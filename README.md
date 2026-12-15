@@ -23,9 +23,10 @@ for the local **Basalt** inference server and **SearXNG** metasearch server.
   ownership detection walks the process tree (basalt.exe → python.exe),
   `\\?\` long paths normalise `/` to `\`, `current` junction is repaired when
   the folder moves.
-- **UX**: 6 tabs (Overview, Launch, Models, Engine, Search, Logs), Ctrl+1..6
-  and Ctrl+Tab shortcuts, first-run "still to set up" checklist, friendly
-  setup errors, CLI helpers (`--searxng-setup`, `--install-basalt <zip> <tag>`).
+- **UX**: dark egui/eframe (glow OpenGL) sidebar UI with 6 tabs (Overview,
+  Launch, Models, Engine, Search, Logs), Ctrl+1..6 and Ctrl+Tab shortcuts,
+  in-window modals/progress dialogs, first-run "still to set up" checklist,
+  friendly setup errors, CLI helpers (`--searxng-setup`, `--install-basalt <zip> <tag>`).
 
 ## Build
 
@@ -36,7 +37,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 
 The GNU toolchain is used because Git Bash's `/usr/bin/link.exe` shadows the
 MSVC linker. Release profile: `opt-level = "s"`, LTO, panic=abort, stripped →
-1.1 MB; working set ~18 MB.
+~5 MB; working set ~75 MB (egui/eframe glow renderer).
 
 ## Layout
 
@@ -45,6 +46,6 @@ MSVC linker. Release profile: `opt-level = "s"`, LTO, panic=abort, stripped →
 - `crates/beacon/src/searxng.rs` — SearXNG install/update/runtime management.
 - `crates/beacon/src/github.rs` — Basalt GitHub release check/install/cleanup.
 - `crates/beacon/src/downloads.rs` — resumable curl.exe downloads.
-- `crates/beacon/src/app.rs` — native Win32 UI + orchestration.
-- `crates/beacon/src/win32.rs` — dark mode, tray, dialogs, folder picker, GDI.
+- `crates/beacon/src/app.rs` — egui/eframe (glow OpenGL) UI + orchestration.
+- `crates/beacon/src/win32.rs` — shell helpers, folder/file pickers, tray icon thread, app icon.
 - `crates/ui` — small shared helpers/theme.

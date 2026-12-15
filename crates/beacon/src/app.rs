@@ -1,16 +1,18 @@
-//! HELM application: native Win32 dark UI. All logic lives in core.rs;
-//! this module is purely UI + orchestration.
+//! Beacon application: egui/eframe (glow) UI + orchestration.
+//! All non-UI logic lives in core.rs / searxng.rs / github.rs / downloads.rs.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::LibraryLoader::*;
-use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout as UiLayout, Margin, RichText, Stroke, StrokeKind};
+use egui_extras::{Column, TableBuilder};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use beacon_ui::theme;
@@ -20,15 +22,9 @@ use crate::core::*;
 use crate::downloads::{self, Download, DlState};
 use crate::github::*;
 use crate::searxng::{self, SearxVersion};
-use crate::win32::*;
+use crate::win32::{self, TrayCmd, TrayHandle};
 
-// ---------------------------------------------------------------- message ids
-
-const WM_RESULT: u32 = WM_APP + 50;
-const WM_TRAY_CMD: u32 = WM_APP + 51;
-const TIMER_STATUS: usize = 1;
-const TIMER_LOG: usize = 2;
-const TIMER_DL: usize = 3;
+// ---------------------------------------------------------------- constants
 
 const TAB_OVERVIEW: usize = 0;
 const TAB_LAUNCH: usize = 1;
@@ -39,6 +35,14 @@ const TAB_LOGS: usize = 5;
 const TAB_COUNT: usize = 6;
 
 const TAB_NAMES: [&str; 6] = ["Overview", "Launch", "Models", "Engine", "Search", "Logs"];
+const TAB_SUBS: [&str; 6] = [
+    "Services, hardware and quick launch",
+    "Presets and launch configuration",
+    "Model catalogue and downloads",
+    "Basalt engine releases",
+    "SearXNG metasearch server",
+    "Live service logs",
+];
 
 const LOG_SOURCES: [(&str, fn(&Layout) -> PathBuf); 4] = [
     ("Basalt engine", |l| l.basalt_log()),
@@ -47,91 +51,50 @@ const LOG_SOURCES: [(&str, fn(&Layout) -> PathBuf); 4] = [
     ("Beacon launcher", |l| l.launcher_log()),
 ];
 
-// control ids
-const IDC_OV_AUTOSTART: u32 = 601;
-const IDC_OV_MINIMIZE: u32 = 602;
-const IDC_OV_DATA: u32 = 603;
-const IDC_OV_PRESET_COMBO: u32 = 610;
-const IDC_OV_LAUNCH: u32 = 611;
+const REASONS: [&str; 6] = ["(default)", "none", "minimal", "low", "medium", "high"];
 
-const IDC_LAUNCH_PRESET_LIST: u32 = 201;
-const IDC_LAUNCH_SAVE: u32 = 202;
-const IDC_LAUNCH_SAVEAS: u32 = 203;
-const IDC_LAUNCH_DELETE: u32 = 204;
-const IDC_LAUNCH_FROM_CFG: u32 = 205;
-const IDC_LAUNCH_PI_SYNC: u32 = 206;
-const IDC_LAUNCH_MODEL_COMBO: u32 = 210;
-const IDC_LAUNCH_CONTEXT: u32 = 211;
-const IDC_LAUNCH_KV_COMBO: u32 = 212;
-const IDC_LAUNCH_TEMP: u32 = 213;
-const IDC_LAUNCH_TOPP: u32 = 214;
-const IDC_LAUNCH_TOPK: u32 = 215;
-const IDC_LAUNCH_REASON: u32 = 216;
-const IDC_LAUNCH_MAXRUN: u32 = 217;
-const IDC_LAUNCH_RAMRES: u32 = 218;
-const IDC_LAUNCH_VRAMRES: u32 = 219;
-const IDC_LAUNCH_RESBUDGET: u32 = 220;
-const IDC_LAUNCH_FITMAX: u32 = 221;
-const IDC_LAUNCH_WARNINGS: u32 = 222;
-const IDC_LAUNCH_GO: u32 = 223;
-const IDC_LAUNCH_PRESET_LABEL: u32 = 251;
+// ---------------------------------------------------------------- palette
 
-const IDC_LIB_ONLYFIT: u32 = 301;
-const IDC_LIB_REFRESH: u32 = 302;
-const IDC_LIB_DOWNLOAD: u32 = 303;
-const IDC_LIB_INSTALL: u32 = 304;
-const IDC_LIB_LIST: u32 = 305;
-const IDC_LIB_STATUS: u32 = 306;
-const IDC_LIB_DETAIL: u32 = 307;
-const IDC_LIB_DELETE: u32 = 308;
-const IDC_LIB_IMPORT: u32 = 309;
-const IDC_LIB_OPEN: u32 = 310;
-const IDC_LIB_OPEN_DL: u32 = 311;
-
-// Search (SearXNG) tab
-const IDC_SRX_INFO: u32 = 700;
-const IDC_SRX_INSTALL: u32 = 701;
-const IDC_SRX_CHECK: u32 = 702;
-const IDC_SRX_REPAIR: u32 = 703;
-const IDC_SRX_OPEN_UI: u32 = 704;
-const IDC_SRX_SETTINGS: u32 = 705;
-const IDC_SRX_FOLDER: u32 = 706;
-const IDC_SRX_DETAIL: u32 = 707;
-const IDC_SRX_START: u32 = 708;
-const IDC_SRX_STOP: u32 = 709;
-
-const IDC_VER_LIST: u32 = 401;
-const IDC_VER_ACTIVATE: u32 = 402;
-const IDC_VER_CHECK: u32 = 403;
-const IDC_VER_OPEN: u32 = 404;
-const IDC_VER_INFO: u32 = 405;
-const IDC_VER_CLEAN: u32 = 406;
-
-const IDC_LOG_SOURCE: u32 = 501;
-const IDC_LOG_OPEN: u32 = 502;
-const IDC_LOG_EDIT: u32 = 503;
-const IDC_LOG_LABEL: u32 = 950;
-
-// overview hit-test ids (custom-drawn card buttons)
-const OV_BASALT_START: i32 = 1001;
-const OV_BASALT_STOP: i32 = 1002;
-const OV_BASALT_UI: i32 = 1003;
-const OV_BASALT_LOGS: i32 = 1004;
-const OV_SEARX_START: i32 = 1005;
-const OV_SEARX_STOP: i32 = 1006;
-const OV_SEARX_UI: i32 = 1007;
-const OV_SEARX_LOGS: i32 = 1008;
-
-// tray menu commands live in win32.rs (TRAY_SHOW .. TRAY_EXIT)
-
-// The main window handle, needed by detached worker threads.
-static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-
-fn main_hwnd() -> HWND {
-    MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed) as HWND
+const fn rgb(bgr: u32) -> Color32 {
+    Color32::from_rgb((bgr & 0xFF) as u8, ((bgr >> 8) & 0xFF) as u8, ((bgr >> 16) & 0xFF) as u8)
 }
 
-// ---------------------------------------------------------------- worker results
+const BG: Color32 = rgb(theme::BG);
+const PANEL: Color32 = rgb(theme::PANEL);
+const CARD: Color32 = rgb(theme::CARD);
+const CARD_BORDER: Color32 = rgb(theme::CARD_BORDER);
+const TEXT: Color32 = rgb(theme::TEXT);
+const TEXT_DIM: Color32 = rgb(theme::TEXT_DIM);
+const ACCENT: Color32 = rgb(theme::ACCENT);
+const GREEN: Color32 = rgb(theme::GREEN);
+const RED: Color32 = rgb(theme::RED);
+const YELLOW: Color32 = rgb(theme::YELLOW);
+const HOVER: Color32 = rgb(theme::HOVER);
+const INPUT_BG: Color32 = rgb(theme::INPUT_BG);
+const ACCENT_SOFT: Color32 = rgb(theme::ACCENT_SOFT);
+const ACCENT_HOVER: Color32 = rgb(theme::ACCENT_HOVER);
+const ACCENT_PRESSED: Color32 = rgb(theme::ACCENT_PRESSED);
+const ACCENT_TEXT: Color32 = rgb(theme::ACCENT_TEXT);
+const BTN_BG: Color32 = rgb(theme::BTN_BG);
+const BTN_HOVER: Color32 = rgb(theme::BTN_HOVER);
+const BTN_PRESSED: Color32 = rgb(theme::BTN_PRESSED);
+const BTN_BORDER: Color32 = rgb(theme::BTN_BORDER);
+const ROW_ALT: Color32 = rgb(theme::ROW_ALT);
+
+fn bold_family() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+fn f_bold(size: f32) -> FontId {
+    FontId::new(size, bold_family())
+}
+fn f_body(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+fn f_mono(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
+}
+
+// ---------------------------------------------------------------- worker results / actions
 
 pub enum WorkerResult {
     ServiceStarted { name: String },
@@ -149,127 +112,411 @@ pub enum WorkerResult {
     SearxCheck { latest: SearxVersion, up_to_date: bool },
 }
 
-static INPUT_RESULT: Mutex<Option<String>> = Mutex::new(None);
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum DlKind {
     Model,
     Update,
 }
 
-// ---------------------------------------------------------------- App
-
-pub struct App {
-    pub layout: Layout,
-    pub hwnd: HWND,
-    pub tray: Option<TrayIcon>,
-    pub tabs: HWND,
-    pub pages: [HWND; TAB_COUNT],
-    pub statusbar: HWND,
-    pub scale: f64,
-
-    pub settings: AppSettings,
-    pub presets: Vec<Preset>,
-    pub hw: Hardware,
-    pub lib: Vec<LibraryRow>,
-    pub lib_only_fit: bool,
-    pub lib_sel: Option<usize>,
-    pub lib_filtering: bool,
-    pub releases: Vec<Release>,
-    pub rel_sel: Option<usize>,
-    pub pending_update: Option<UpstreamRelease>,
-
-    pub busy: bool,
-    pub last_msg: String,
-    pub warnings: String,
-    pub log_source: usize,
-    pub log_cache: String,
-    pub dl: Option<Download>,
-    pub dl_dest: Option<PathBuf>,
-    pub dl_kind: DlKind,
-    pub progress_hwnd: HWND,
-    pub setup_mode: bool,
-    pub sel_preset: Option<usize>,
-    pub mouse: (i32, i32),
-    pub hov_btn: Option<i32>,
-    pub btn_rects: Vec<(i32, i32, i32, i32, i32)>, // id, x, y, w, h
-    pub status_tick: u32,
+#[derive(Clone, Copy, PartialEq)]
+enum MsgKind {
+    Info,
+    Warn,
+    Error,
 }
 
-fn s(app: &App, v: i32) -> i32 {
-    (v as f64 * app.scale) as i32
+#[derive(Clone)]
+enum PendingAction {
+    DeletePreset(usize),
+    SavePresetAs,
+    StartModelDownload {
+        url: String,
+        part: PathBuf,
+        final_path: PathBuf,
+        total: Option<u64>,
+        file: String,
+    },
+    InstallDownload(PathBuf),
+    KeepDownload(PathBuf),
+    InstallSelectedDownload(PathBuf),
+    DeleteModel(PathBuf),
+    ActivateRelease(PathBuf, String),
+    CleanupReleases,
+    ImportModels { files: Vec<PathBuf>, total: u64 },
+    InstallUpdate(UpstreamRelease),
+    SearxInstall(SearxVersion),
+    LaunchBasalt(PathBuf),
+}
+
+enum Dialog {
+    Info {
+        title: String,
+        text: String,
+        kind: MsgKind,
+        on_ok: Option<PendingAction>,
+    },
+    Confirm {
+        title: String,
+        text: String,
+        on_yes: PendingAction,
+        on_no: Option<PendingAction>,
+    },
+    Input {
+        title: String,
+        prompt: String,
+        value: String,
+        on_ok: PendingAction,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DialogOutcome {
+    Ok,
+    Cancel,
+    Yes,
+    No,
+}
+
+static SETUP_STAGE: Mutex<String> = Mutex::new(String::new());
+
+// ---------------------------------------------------------------- fonts / style
+
+fn setup_fonts_and_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let fdir = PathBuf::from(windir).join("Fonts");
+    let mut prop = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut bold_chain = prop.clone();
+    if let Ok(b) = std::fs::read(fdir.join("segoeui.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_ui".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(b)));
+        prop.insert(0, "segoe_ui".to_owned());
+        bold_chain = prop.clone();
+    }
+    if let Ok(b) = std::fs::read(fdir.join("segoeuib.ttf")) {
+        fonts.font_data.insert(
+            "segoe_ui_bold".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(b)),
+        );
+        bold_chain.insert(0, "segoe_ui_bold".to_owned());
+    }
+    if let Ok(b) = std::fs::read(fdir.join("consola.ttf")) {
+        fonts
+            .font_data
+            .insert("consola".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(b)));
+        let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+        mono.insert(0, "consola".to_owned());
+    }
+    fonts.families.insert(FontFamily::Proportional, prop);
+    fonts.families.insert(bold_family(), bold_chain);
+    ctx.set_fonts(fonts);
+
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|style| {
+        style.text_styles = [
+            (egui::TextStyle::Heading, f_bold(19.0)),
+            (egui::TextStyle::Body, f_body(13.5)),
+            (egui::TextStyle::Monospace, f_mono(11.5)),
+            (egui::TextStyle::Button, f_body(12.5)),
+            (egui::TextStyle::Small, f_body(11.0)),
+        ]
+        .into_iter()
+        .collect();
+        style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size = egui::vec2(36.0, 28.0);
+        style.spacing.combo_width = 180.0;
+        style.spacing.scroll.floating = false;
+        style.spacing.scroll.bar_width = 9.0;
+        style.spacing.scroll.bar_inner_margin = 2.0;
+        style.spacing.scroll.bar_outer_margin = 2.0;
+        style.visuals = dark_visuals();
+    });
+}
+
+fn dark_visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    v.dark_mode = true;
+    v.panel_fill = BG;
+    v.window_fill = CARD;
+    v.window_stroke = Stroke::new(1.0, CARD_BORDER);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.extreme_bg_color = INPUT_BG;
+    v.text_edit_bg_color = Some(INPUT_BG);
+    v.faint_bg_color = ROW_ALT;
+    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = Stroke::new(1.0, TEXT);
+    v.widgets.noninteractive.bg_fill = CARD;
+    v.widgets.noninteractive.weak_bg_fill = CARD;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, CARD_BORDER);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    v.widgets.noninteractive.expansion = 0.0;
+    v.widgets.inactive.bg_fill = BTN_BG;
+    v.widgets.inactive.weak_bg_fill = BTN_BG;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, BTN_BORDER);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.inactive.corner_radius = CornerRadius::same(6);
+    v.widgets.inactive.expansion = 0.0;
+    v.widgets.hovered.bg_fill = BTN_HOVER;
+    v.widgets.hovered.weak_bg_fill = BTN_HOVER;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, BTN_BORDER);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.hovered.corner_radius = CornerRadius::same(6);
+    v.widgets.hovered.expansion = 0.0;
+    v.widgets.active.bg_fill = BTN_PRESSED;
+    v.widgets.active.weak_bg_fill = BTN_PRESSED;
+    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.active.corner_radius = CornerRadius::same(6);
+    v.widgets.active.expansion = 0.0;
+    v.widgets.open.bg_fill = BTN_HOVER;
+    v.widgets.open.weak_bg_fill = BTN_HOVER;
+    v.widgets.open.bg_stroke = Stroke::new(1.0, BTN_BORDER);
+    v.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.open.corner_radius = CornerRadius::same(6);
+    v.widgets.open.expansion = 0.0;
+    v
 }
 
 // ---------------------------------------------------------------- entry
 
 pub fn run() {
     if !single_instance_guard() {
-        unsafe {
-            let class = ws("BeaconMainClass");
-            let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
-            if !hwnd.is_null() {
+        focus_existing_window();
+        std::process::exit(0);
+    }
+    win32::set_dpi_awareness();
+    let layout = Layout::new();
+    let settings = load_app_settings(&layout);
+    if let Some(tag) = repair_current_link(&layout) {
+        log_line(&layout, &format!("Repaired the 'current' link (folder moved/copied) -> {tag}"));
+    }
+
+    let ctx = egui::Context::default();
+    setup_fonts_and_style(&ctx);
+    let (tray_rx, tray) = win32::spawn_tray(
+        &format!("{} {} — local model launcher", APP_NAME, APP_VERSION),
+        ctx.clone(),
+    );
+    let start_visible = !(settings.start_minimized && tray.is_some());
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Beacon — local model launcher")
+            .with_inner_size([1020.0, 700.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_app_id("Beacon")
+            .with_visible(start_visible),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+
+    let app_layout = layout.clone();
+    let res = eframe::run_native_ext(
+        "Beacon",
+        options,
+        Some(ctx),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc,
+                app_layout,
+                settings,
+                tray_rx,
+                tray,
+            )) as Box<dyn eframe::App>)
+        }),
+    );
+    let _ = res;
+}
+
+unsafe extern "system" fn enum_focus_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut buf = [0u16; 256];
+    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
+    if n > 0 {
+        let title = String::from_utf16_lossy(&buf[..n]);
+        if title.contains("local model launcher") {
+            if IsWindowVisible(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             }
+            *(lparam as *mut bool) = true;
+            return 0;
         }
-        std::process::exit(0);
     }
+    1
+}
 
-    set_dpi_awareness();
-    let layout = Layout::new();
-    let settings = load_app_settings(&layout);
-
+fn focus_existing_window() {
     unsafe {
-        let hinstance = GetModuleHandleW(std::ptr::null());
-        register_common_controls();
-        register_page_class();
-
-        let class = ws("BeaconMainClass");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpszClassName: class.as_ptr(),
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinstance,
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16) as _,
-            hbrBackground: CreateSolidBrush(theme::BG) as _,
-            ..std::mem::zeroed()
-        };
-        RegisterClassExW(&wc);
-
-        let dpi = GetDpiForSystem();
-        let scale = dpi as f64 / 96.0;
-
-        let title = ws("Beacon — local model launcher");
-        let hwnd = CreateWindowExW(
-            0,
-            class.as_ptr(),
-            title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT, CW_USEDEFAULT,
-            (1020.0 * scale) as i32,
-            (700.0 * scale) as i32,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hinstance,
-            std::ptr::null(),
-        );
-        if hwnd.is_null() {
-            msg_error(std::ptr::null_mut(), "Failed to create the main window.");
-            std::process::exit(1);
+        use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+        // Ask the running instance to show + focus its viewport (proper egui
+        // viewport state, works even if the window started hidden in the tray).
+        let ev_name = beacon_ui::ws("Local\\BeaconShowEvent");
+        let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr());
+        if !ev.is_null() {
+            SetEvent(ev);
+            CloseHandle(ev);
         }
-        MAIN_HWND.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
-        enable_dark_mode(hwnd);
+        let mut found = false;
+        EnumWindows(Some(enum_focus_window), &mut found as *mut bool as isize);
+    }
+}
 
-        let app = Box::new(App {
-            layout: layout.clone(),
+// ---------------------------------------------------------------- App
+
+pub struct App {
+    layout: Layout,
+    hwnd: isize,
+    ctx: egui::Context,
+    tx: Sender<WorkerResult>,
+    rx: Receiver<WorkerResult>,
+    tray_rx: Receiver<TrayCmd>,
+    tray: Option<TrayHandle>,
+    wake_rx: Receiver<()>,
+
+    settings: AppSettings,
+    presets: Vec<Preset>,
+    sel_preset: Option<usize>,
+    ov_preset: usize,
+    hw: Hardware,
+    lib: Vec<LibraryRow>,
+    lib_only_fit: bool,
+    lib_sel: Option<usize>,
+    lib_filtering: bool,
+    releases: Vec<Release>,
+    rel_sel: Option<usize>,
+    pending_update: Option<UpstreamRelease>,
+
+    busy: bool,
+    last_msg: String,
+    warnings: String,
+    tab: usize,
+
+    bs: ServiceStatus,
+    ss: ServiceStatus,
+    autostart_on: bool,
+    status_tick: u32,
+    next_status: Instant,
+
+    log_source: usize,
+    log_cache: String,
+    log_follow: bool,
+    next_log: Instant,
+
+    dl: Option<Download>,
+    dl_dest: Option<PathBuf>,
+    dl_kind: DlKind,
+    setup_mode: bool,
+    progress_title: String,
+    next_dl: Instant,
+
+    // Launch editor state
+    ed_model: Option<usize>,
+    model_list: Vec<String>,
+    kv_formats: Vec<String>,
+    ed_kv: usize,
+    ed_reason: usize,
+    ed_context: String,
+    ed_temp: String,
+    ed_topp: String,
+    ed_topk: String,
+    ed_maxrun: String,
+    ed_ramres: String,
+    ed_vramres: String,
+    ed_resbudget: String,
+    ed_fitmax: bool,
+
+    // cached info text
+    search_info: String,
+    search_body: String,
+    search_installed: bool,
+    setup_hint: Option<String>,
+
+    dialog: Option<Dialog>,
+    input_focus_pending: bool,
+    pending_hide: bool,
+    exiting: bool,
+    cleaned_up: bool,
+
+    debug_state: bool,
+    debug_rects: BTreeMap<String, [f32; 4]>,
+}
+
+impl App {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        layout: Layout,
+        settings: AppSettings,
+        tray_rx: Receiver<TrayCmd>,
+        tray: Option<TrayHandle>,
+    ) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let mut hwnd: isize = 0;
+        if let Ok(wh) = cc.window_handle() {
+            if let RawWindowHandle::Win32(w) = wh.as_raw() {
+                let h = w.hwnd.get() as HWND;
+                hwnd = h as isize;
+                unsafe {
+                    win32::enable_dark_mode(h);
+                    let hinst = GetModuleHandleW(std::ptr::null());
+                    let icon = LoadImageW(
+                        hinst,
+                        1 as *const u16,
+                        IMAGE_ICON,
+                        0,
+                        0,
+                        LR_DEFAULTSIZE | LR_SHARED,
+                    ) as isize;
+                    if icon != 0 {
+                        SendMessageW(h, WM_SETICON, ICON_BIG as usize, icon);
+                        SendMessageW(h, WM_SETICON, ICON_SMALL as usize, icon);
+                    }
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        unsafe {
+            use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+            let ev_name = beacon_ui::ws("Local\\BeaconShowEvent");
+            let ev = CreateEventW(std::ptr::null(), 0, 0, ev_name.as_ptr());
+            if !ev.is_null() {
+                let ctx2 = ctx.clone();
+                let ev_i = ev as isize;
+                std::thread::spawn(move || loop {
+                    let r = WaitForSingleObject(ev_i as HANDLE, INFINITE);
+                    if r == 0 {
+                        let _ = wake_tx.send(());
+                        ctx2.request_repaint();
+                    } else {
+                        break;
+                    }
+                });
+            }
+        }
+        let pending_hide = settings.start_minimized && tray.is_some();
+        let kv_formats = all_kv_formats();
+        let debug_state = std::env::var("BEACON_DEBUG_STATE").map(|v| v == "1").unwrap_or(false);
+        let mut app = App {
+            layout,
             hwnd,
-            tray: None,
-            tabs: std::ptr::null_mut(),
-            pages: [std::ptr::null_mut(); TAB_COUNT],
-            statusbar: std::ptr::null_mut(),
-            scale,
-            settings: settings.clone(),
+            ctx,
+            tx,
+            rx,
+            tray_rx,
+            tray,
+            wake_rx,
+            settings,
             presets: Vec::new(),
+            sel_preset: None,
+            ov_preset: 0,
             hw: Hardware::default(),
             lib: Vec::new(),
             lib_only_fit: false,
@@ -281,1517 +528,3439 @@ pub fn run() {
             busy: false,
             last_msg: String::new(),
             warnings: String::new(),
+            tab: TAB_OVERVIEW,
+            bs: ServiceStatus { running: false, pid: None, image: String::new(), internal: false },
+            ss: ServiceStatus { running: false, pid: None, image: String::new(), internal: false },
+            autostart_on: autostart_enabled(),
+            status_tick: 0,
+            next_status: Instant::now() + Duration::from_millis(1500),
             log_source: 0,
             log_cache: String::new(),
+            log_follow: true,
+            next_log: Instant::now(),
             dl: None,
             dl_dest: None,
             dl_kind: DlKind::Model,
-            progress_hwnd: std::ptr::null_mut(),
             setup_mode: false,
-            sel_preset: None,
-            mouse: (-1, -1),
-            hov_btn: None,
-            btn_rects: Vec::new(),
-            status_tick: 0,
-        });
-        let app_ptr = Box::into_raw(app);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
-        build_ui(&mut *app_ptr);
-
-        // tray icon
-        let tray = TrayIcon::new(hwnd, &format!("{} {} — local model launcher", APP_NAME, APP_VERSION));
-        (*app_ptr).tray = tray;
-
-        ShowWindow(hwnd, if settings.start_minimized { SW_MINIMIZE } else { SW_SHOW });
-        SetForegroundWindow(hwnd);
-        if !settings.start_minimized {
-            if let Some(hint) = setup_hint(&(*app_ptr).layout) {
-                msg_info(hwnd, &hint, "Welcome to Beacon");
-            }
-        }
-
-        SetTimer(hwnd, TIMER_STATUS, 1500, None);
-        SetTimer(hwnd, TIMER_LOG, 2500, None);
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            // Keyboard tab switching: Ctrl+Tab / Ctrl+Shift+Tab cycle tabs,
-            // Ctrl+1 .. Ctrl+6 jump straight to a tab.
-            if msg.message == WM_KEYDOWN
-                && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL as i32,
-                ) < 0
-            {
-                let vk = msg.wParam as i32;
-                let app = &mut *app_ptr;
-                if vk == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB as i32 {
-                    let shift = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                        windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT as i32,
-                    ) < 0;
-                    let cur = SendMessageW(app.tabs, TCM_GETCURSEL, 0, 0) as usize;
-                    let next = if shift { (cur + TAB_COUNT - 1) % TAB_COUNT } else { (cur + 1) % TAB_COUNT };
-                    SendMessageW(app.tabs, TCM_SETCURSEL, next, 0);
-                    select_tab(app, next);
-                    continue;
-                }
-                if vk >= '1' as i32 && vk <= '6' as i32 {
-                    let idx = (vk - '1' as i32) as usize;
-                    SendMessageW(app.tabs, TCM_SETCURSEL, idx, 0);
-                    select_tab(app, idx);
-                    continue;
-                }
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-}
-
-unsafe fn register_common_controls() {
-    let mut icc: INITCOMMONCONTROLSEX = std::mem::zeroed();
-    icc.dwSize = std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32;
-    icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES
-        | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS;
-    InitCommonControlsEx(&icc);
-}
-
-unsafe fn register_page_class() {
-    let class = ws("BeaconPageClass");
-    let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpszClassName: class.as_ptr(),
-        lpfnWndProc: Some(page_proc),
-        hInstance: GetModuleHandleW(std::ptr::null()),
-        ..std::mem::zeroed()
-    };
-    RegisterClassExW(&wc);
-}
-
-// ---------------------------------------------------------------- window proc
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
-    if app_ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let app = &mut *app_ptr;
-
-    match msg {
-        WM_SIZE => {
-            layout_pages(app);
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_COMMAND => {
-            let id = (wparam & 0xFFFF) as u32;
-            let code = ((wparam >> 16) & 0xFFFF) as u32;
-            handle_command(app, hwnd, id, code);
-            0
-        }
-        WM_NOTIFY => {
-            handle_notify(app, lparam);
-            0
-        }
-        WM_TIMER => {
-            match wparam as usize {
-                TIMER_STATUS => tick_status(app),
-                TIMER_LOG => tick_log(app),
-                TIMER_DL => tick_download(app),
-                _ => {}
-            }
-            0
-        }
-        WM_RESULT => {
-            let r = *Box::from_raw(lparam as *mut WorkerResult);
-            handle_worker_result(app, r);
-            0
-        }
-        WM_TRAY_CMD => {
-            handle_tray_cmd(app, wparam as u32);
-            0
-        }
-        WM_CLOSE => {
-            if app.settings.start_minimized {
-                ShowWindow(hwnd, SW_HIDE);
-            } else {
-                shutdown(app);
-                DestroyWindow(hwnd);
-            }
-            0
-        }
-        WM_DESTROY => {
-            if let Some(t) = app.tray.take() {
-                t.remove();
-            }
-            KillTimer(hwnd, TIMER_STATUS);
-            KillTimer(hwnd, TIMER_LOG);
-            KillTimer(hwnd, TIMER_DL);
-            PostQuitMessage(0);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-fn shutdown(_app: &mut App) {
-    // Stop anything we spawned so no orphans remain (best effort).
-    let pids: Vec<u32> = spawned_pids().into_iter().collect();
-    for pid in pids {
-        let _ = stop_process_tree(pid, &[]);
-    }
-}
-
-// ---------------------------------------------------------------- UI construction
-
-unsafe fn build_ui(app: &mut App) {
-    let hwnd = app.hwnd;
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let font = ui_font((12.0 * app.scale) as i32);
-
-    // Tab control
-    app.tabs = CreateWindowExW(
-        0,
-        ws("SysTabControl32").as_ptr(),
-        std::ptr::null(),
-        WS_CHILD | WS_TABSTOP | WS_VISIBLE | TCS_FOCUSNEVER,
-        s(app, 10), s(app, 8), s(app, 600), s(app, 30),
-        hwnd, 100 as HMENU, hinst, std::ptr::null(),
-    );
-    for (i, name) in TAB_NAMES.iter().enumerate() {
-        let t = ws(name);
-        let mut item = TCITEMW {
-            mask: TCIF_TEXT,
-            pszText: t.as_ptr() as *mut u16,
-            ..std::mem::zeroed()
+            progress_title: String::new(),
+            next_dl: Instant::now(),
+            ed_model: None,
+            model_list: Vec::new(),
+            kv_formats,
+            ed_kv: 0,
+            ed_reason: 0,
+            ed_context: String::new(),
+            ed_temp: String::new(),
+            ed_topp: String::new(),
+            ed_topk: String::new(),
+            ed_maxrun: String::new(),
+            ed_ramres: String::new(),
+            ed_vramres: String::new(),
+            ed_resbudget: String::new(),
+            ed_fitmax: false,
+            search_info: String::new(),
+            search_body: String::new(),
+            search_installed: false,
+            setup_hint: None,
+            dialog: None,
+            input_focus_pending: false,
+            pending_hide,
+            exiting: false,
+            cleaned_up: false,
+            debug_state,
+            debug_rects: BTreeMap::new(),
         };
-        SendMessageW(app.tabs, TCM_INSERTITEMW, i, &mut item as *mut _ as LPARAM);
-    }
-    SendMessageW(app.tabs, TCM_SETCURSEL, TAB_OVERVIEW, 0);
-
-    // Pages
-    for i in 0..TAB_COUNT {
-        let p = CreateWindowExW(
-            0,
-            ws("BeaconPageClass").as_ptr(),
-            std::ptr::null(),
-            WS_CHILD | WS_CLIPCHILDREN | WS_VISIBLE,
-            0, 0, 10, 10,
-            hwnd, (200 + i) as HMENU, hinst, std::ptr::null(),
-        );
-        app.pages[i] = p;
-        if i != TAB_OVERVIEW {
-            ShowWindow(p, SW_HIDE);
+        app.refresh_model_list();
+        app.ed_model = if app.model_list.is_empty() { None } else { Some(0) };
+        app.presets = load_presets(&app.layout);
+        if !app.presets.is_empty() {
+            app.select_preset(0);
         }
-    }
-
-    // Status bar
-    app.statusbar = CreateWindowExW(
-        0,
-        ws("msctls_statusbar32").as_ptr(),
-        std::ptr::null(),
-        WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-        0, 0, 10, 24,
-        hwnd, 300 as HMENU, hinst, std::ptr::null(),
-    );
-    set_font(app.statusbar, (11.0 * app.scale) as i32);
-
-    build_overview_controls(app);
-    build_launch_tab(app);
-    build_models_tab(app);
-    build_versions_tab(app);
-    build_search_tab(app);
-    build_logs_tab(app);
-
-    SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-    layout_pages(app);
-
-    // initial async loads
-    if let Some(tag) = repair_current_link(&app.layout) {
-        log_line(&app.layout, &format!("Repaired the 'current' link (folder moved/copied) -> {tag}"));
-    }
-    // Hardware probe (nvidia-smi) runs off the UI thread so startup is instant.
-    let hw_layout = app.layout.clone();
-    spawn_worker(app.hwnd, move || WorkerResult::Hw { hw: detect_hardware(&hw_layout) });
-    refresh_library(app);
-    refresh_releases(app);
-    app.presets = load_presets(&app.layout);
-    fill_preset_list(app);
-    select_preset(app, 0);
-    update_status_texts(app);
-    refresh_search_info(app);
-}
-
-unsafe fn build_overview_controls(app: &mut App) {
-    let page = app.pages[TAB_OVERVIEW];
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let mk = |class: &str, text: &str, id: u32, style: u32| -> HWND {
-        let c = ws(class);
-        let t = ws(text);
-        CreateWindowExW(0, c.as_ptr(), t.as_ptr(), style, 0, 0, 10, 10, page, id as HMENU, hinst, std::ptr::null())
-    };
-
-    let cb = mk("BUTTON", "Launch Beacon at Windows startup", IDC_OV_AUTOSTART,
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32);
-    set_font(cb, (12.0 * app.scale) as i32);
-    if autostart_enabled() {
-        SendMessageW(cb, BM_SETCHECK, BST_CHECKED as usize, 0);
-    }
-
-    let cb2 = mk("BUTTON", "Start minimized to tray", IDC_OV_MINIMIZE,
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32);
-    set_font(cb2, (12.0 * app.scale) as i32);
-    if app.settings.start_minimized {
-        SendMessageW(cb2, BM_SETCHECK, BST_CHECKED as usize, 0);
-    }
-
-    let btn = mk("BUTTON", "Open data folder", IDC_OV_DATA,
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    set_font(btn, (12.0 * app.scale) as i32);
-
-    let combo = mk("COMBOBOX", "", IDC_OV_PRESET_COMBO,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32 | WS_VSCROLL);
-    set_font(combo, (12.0 * app.scale) as i32);
-
-    let go = mk("BUTTON", "Launch Basalt", IDC_OV_LAUNCH,
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    set_font(go, (12.0 * app.scale) as i32);
-}
-
-unsafe fn build_launch_tab(app: &mut App) {
-    let page = app.pages[TAB_LAUNCH];
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let mk = |class: &str, text: &str, id: u32, style: u32| -> HWND {
-        let c = ws(class);
-        let t = ws(text);
-        CreateWindowExW(0, c.as_ptr(), t.as_ptr(), style, 0, 0, 10, 10, page, id as HMENU, hinst, std::ptr::null())
-    };
-
-    let lbl = mk("STATIC", "Presets", IDC_LAUNCH_PRESET_LABEL, WS_CHILD | WS_VISIBLE);
-    set_font(lbl, (12.0 * app.scale) as i32);
-
-    let list = mk("LISTBOX", "", IDC_LAUNCH_PRESET_LIST,
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_USETABSTOPS as u32);
-    set_font(list, (12.0 * app.scale) as i32);
-
-    let save = mk("BUTTON", "Save preset", IDC_LAUNCH_SAVE, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let saveas = mk("BUTTON", "Save as…", IDC_LAUNCH_SAVEAS, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let del = mk("BUTTON", "Delete preset", IDC_LAUNCH_DELETE, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let fromcfg = mk("BUTTON", "Launch from config file…", IDC_LAUNCH_FROM_CFG, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    for b in [&save, &saveas, &del, &fromcfg] {
-        set_font(*b, (12.0 * app.scale) as i32);
-    }
-
-    let pi = mk("BUTTON", "Update Pi config on launch", IDC_LAUNCH_PI_SYNC,
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32);
-    set_font(pi, (12.0 * app.scale) as i32);
-    if app.settings.pi_sync {
-        SendMessageW(pi, BM_SETCHECK, BST_CHECKED as usize, 0);
-    }
-
-    // right side fields
-    mk("STATIC", "Model", 900, WS_CHILD | WS_VISIBLE);
-    let model = mk("COMBOBOX", "", IDC_LAUNCH_MODEL_COMBO,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32 | WS_VSCROLL);
-    set_font(model, (12.0 * app.scale) as i32);
-
-    mk("STATIC", "Max context (tokens)", 901, WS_CHILD | WS_VISIBLE);
-    let ctx = mk("EDIT", "", IDC_LAUNCH_CONTEXT, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32);
-    set_font(ctx, (12.0 * app.scale) as i32);
-
-    mk("STATIC", "KV cache format", 902, WS_CHILD | WS_VISIBLE);
-    let kv = mk("COMBOBOX", "", IDC_LAUNCH_KV_COMBO,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32 | WS_VSCROLL);
-    set_font(kv, (12.0 * app.scale) as i32);
-
-    mk("STATIC", "Temperature", 903, WS_CHILD | WS_VISIBLE);
-    let temp = mk("EDIT", "", IDC_LAUNCH_TEMP, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32);
-    mk("STATIC", "Top-p", 904, WS_CHILD | WS_VISIBLE);
-    let topp = mk("EDIT", "", IDC_LAUNCH_TOPP, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32);
-    mk("STATIC", "Top-k", 905, WS_CHILD | WS_VISIBLE);
-    let topk = mk("EDIT", "", IDC_LAUNCH_TOPK, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32);
-    for e in [&temp, &topp, &topk] {
-        set_font(*e, (12.0 * app.scale) as i32);
-    }
-
-    mk("STATIC", "Reasoning effort", 906, WS_CHILD | WS_VISIBLE);
-    let reason = mk("COMBOBOX", "", IDC_LAUNCH_REASON,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32);
-    set_font(reason, (12.0 * app.scale) as i32);
-    for r in ["(default)", "none", "minimal", "low", "medium", "high"] {
-        let t = ws(r);
-        SendMessageW(reason, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
-    }
-
-    mk("STATIC", "Max running (images)", 907, WS_CHILD | WS_VISIBLE);
-    let maxrun = mk("EDIT", "", IDC_LAUNCH_MAXRUN, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32);
-    set_font(maxrun, (12.0 * app.scale) as i32);
-
-    mk("STATIC", "RAM reserve (MiB)", 908, WS_CHILD | WS_VISIBLE);
-    let ramres = mk("EDIT", "", IDC_LAUNCH_RAMRES, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32);
-    mk("STATIC", "VRAM reserve (MiB)", 909, WS_CHILD | WS_VISIBLE);
-    let vramres = mk("EDIT", "", IDC_LAUNCH_VRAMRES, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32);
-    mk("STATIC", "Resident budget (GiB)", 910, WS_CHILD | WS_VISIBLE);
-    let resbud = mk("EDIT", "", IDC_LAUNCH_RESBUDGET, WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32);
-    for e in [&ramres, &vramres, &resbud] {
-        set_font(*e, (12.0 * app.scale) as i32);
-    }
-
-    let fitmax = mk("BUTTON", "Fit max tokens to hardware", IDC_LAUNCH_FITMAX,
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32);
-    set_font(fitmax, (12.0 * app.scale) as i32);
-
-    mk("STATIC", "Warnings / notes", 911, WS_CHILD | WS_VISIBLE);
-    let warn = mk("EDIT", "", IDC_LAUNCH_WARNINGS,
-        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL);
-    set_font(warn, (11.0 * app.scale) as i32);
-
-    let go = mk("BUTTON", "Launch Basalt", IDC_LAUNCH_GO,
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32 | BS_DEFPUSHBUTTON as u32);
-    set_font(go, (13.0 * app.scale) as i32);
-
-    // populate model combo
-    for m in installed_models(&app.layout) {
-        let t = ws(&m.file_name().unwrap_or_default().to_string_lossy());
-        SendMessageW(model, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
-    }
-    for k in all_kv_formats() {
-        let t = ws(&k);
-        SendMessageW(kv, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
-    }
-    if SendMessageW(kv, CB_GETCOUNT, 0, 0) > 0 {
-        SendMessageW(kv, CB_SETCURSEL, 0, 0);
-    }
-    SendMessageW(reason, CB_SETCURSEL, 0, 0);
-}
-
-unsafe fn build_models_tab(app: &mut App) {
-    let page = app.pages[TAB_MODELS];
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let mk = |class: &str, text: &str, id: u32, style: u32| -> HWND {
-        let c = ws(class);
-        let t = ws(text);
-        CreateWindowExW(0, c.as_ptr(), t.as_ptr(), style, 0, 0, 10, 10, page, id as HMENU, hinst, std::ptr::null())
-    };
-
-    let onlyfit = mk("BUTTON", "Only likely fits", IDC_LIB_ONLYFIT, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32);
-    set_font(onlyfit, (12.0 * app.scale) as i32);
-    let refresh = mk("BUTTON", "Refresh", IDC_LIB_REFRESH, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let dl = mk("BUTTON", "Download selected", IDC_LIB_DOWNLOAD, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let inst = mk("BUTTON", "Install selected download", IDC_LIB_INSTALL, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let status = mk("STATIC", "", IDC_LIB_STATUS, WS_CHILD | WS_VISIBLE);
-    let detail = mk("EDIT", "Select a pack for details.", IDC_LIB_DETAIL,
-        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32);
-    for w in [&refresh, &dl, &inst, &status, &detail] {
-        set_font(*w, (12.0 * app.scale) as i32);
-    }
-
-    let list = mk("LISTVIEW", "", IDC_LIB_LIST,
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL);
-    set_font(list, (12.0 * app.scale) as i32);
-
-    let del = mk("BUTTON", "Delete selected model", IDC_LIB_DELETE, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let imp = mk("BUTTON", "Import from folder…", IDC_LIB_IMPORT, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let open = mk("BUTTON", "Open models folder", IDC_LIB_OPEN, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let opendl = mk("BUTTON", "Open downloads folder", IDC_LIB_OPEN_DL, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    for b in [&del, &imp, &open, &opendl] {
-        set_font(*b, (12.0 * app.scale) as i32);
-    }
-
-    let cols: [(&str, i32); 6] = [
-        ("Model", 300),
-        ("Family", 150),
-        ("Installed", 80),
-        ("Size", 80),
-        ("KV options", 220),
-        ("Fit estimate", 250),
-    ];
-    for (i, (name, w)) in cols.iter().enumerate() {
-        let mut col = LVCOLUMNW {
-            mask: LVCF_TEXT | LVCF_WIDTH,
-            cx: s(app, *w),
-            fmt: LVCFMT_LEFT,
-            ..std::mem::zeroed()
-        };
-        let t = ws(name);
-        col.pszText = t.as_ptr() as *mut u16;
-        SendMessageW(list, LVM_SETCOLUMN, i as usize, &mut col as *mut _ as LPARAM);
-    }
-}
-
-unsafe fn build_versions_tab(app: &mut App) {
-    let page = app.pages[TAB_VERSIONS];
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let mk = |class: &str, text: &str, id: u32, style: u32| -> HWND {
-        let c = ws(class);
-        let t = ws(text);
-        CreateWindowExW(0, c.as_ptr(), t.as_ptr(), style, 0, 0, 10, 10, page, id as HMENU, hinst, std::ptr::null())
-    };
-
-    let info = mk("STATIC", "", IDC_VER_INFO, WS_CHILD | WS_VISIBLE);
-    set_font(info, (12.0 * app.scale) as i32);
-
-    let list = mk("LISTVIEW", "", IDC_VER_LIST,
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL);
-    set_font(list, (12.0 * app.scale) as i32);
-    let cols: [(&str, i32); 4] = [
-        ("Version", 140),
-        ("Status", 130),
-        ("Active", 60),
-        ("Location", 540),
-    ];
-    for (i, (name, w)) in cols.iter().enumerate() {
-        let mut col = LVCOLUMNW {
-            mask: LVCF_TEXT | LVCF_WIDTH,
-            cx: s(app, *w),
-            fmt: LVCFMT_LEFT,
-            ..std::mem::zeroed()
-        };
-        let t = ws(name);
-        col.pszText = t.as_ptr() as *mut u16;
-        SendMessageW(list, LVM_SETCOLUMN, i as usize, &mut col as *mut _ as LPARAM);
-    }
-
-    let act = mk("BUTTON", "Activate selected", IDC_VER_ACTIVATE, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let check = mk("BUTTON", "Check for updates", IDC_VER_CHECK, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let open = mk("BUTTON", "Open releases folder", IDC_VER_OPEN, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let clean = mk("BUTTON", "Clean up old releases", IDC_VER_CLEAN, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    for b in [&act, &check, &open, &clean] {
-        set_font(*b, (12.0 * app.scale) as i32);
-    }
-}
-
-unsafe fn build_search_tab(app: &mut App) {
-    let page = app.pages[TAB_SEARCH];
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let mk = |class: &str, text: &str, id: u32, style: u32| -> HWND {
-        let c = ws(class);
-        let t = ws(text);
-        CreateWindowExW(0, c.as_ptr(), t.as_ptr(), style, 0, 0, 10, 10, page, id as HMENU, hinst, std::ptr::null())
-    };
-
-    let info = mk("STATIC", "", IDC_SRX_INFO, WS_CHILD | WS_VISIBLE);
-    set_font(info, (12.0 * app.scale) as i32);
-
-    let startb = mk("BUTTON", "Start SearXNG", IDC_SRX_START, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let stopb = mk("BUTTON", "Stop SearXNG", IDC_SRX_STOP, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    for b in [&startb, &stopb] {
-        set_font(*b, (12.0 * app.scale) as i32);
-    }
-
-    let install = mk("BUTTON", "Install SearXNG", IDC_SRX_INSTALL, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let check = mk("BUTTON", "Check for updates", IDC_SRX_CHECK, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let repair = mk("BUTTON", "Repair dependencies", IDC_SRX_REPAIR, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let openui = mk("BUTTON", "Open web UI", IDC_SRX_OPEN_UI, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let settings = mk("BUTTON", "Edit settings.yml", IDC_SRX_SETTINGS, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    let folder = mk("BUTTON", "Open folder", IDC_SRX_FOLDER, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    for b in [&install, &check, &repair, &openui, &settings, &folder] {
-        set_font(*b, (12.0 * app.scale) as i32);
-    }
-
-    let detail = mk("EDIT", "", IDC_SRX_DETAIL,
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_READONLY as u32);
-    set_font(detail, (11.0 * app.scale) as i32);
-}
-
-unsafe fn build_logs_tab(app: &mut App) {
-    let page = app.pages[TAB_LOGS];
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let mk = |class: &str, text: &str, id: u32, style: u32| -> HWND {
-        let c = ws(class);
-        let t = ws(text);
-        CreateWindowExW(0, c.as_ptr(), t.as_ptr(), style, 0, 0, 10, 10, page, id as HMENU, hinst, std::ptr::null())
-    };
-
-    mk("STATIC", "Log file:", IDC_LOG_LABEL, WS_CHILD | WS_VISIBLE);
-    let src = mk("COMBOBOX", "", IDC_LOG_SOURCE,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST as u32);
-    set_font(src, (12.0 * app.scale) as i32);
-    for (name, _) in LOG_SOURCES.iter() {
-        let t = ws(name);
-        SendMessageW(src, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
-    }
-    SendMessageW(src, CB_SETCURSEL, 0, 0);
-
-    let open = mk("BUTTON", "Open folder", IDC_LOG_OPEN, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32);
-    set_font(open, (12.0 * app.scale) as i32);
-
-    let edit = mk("EDIT", "", IDC_LOG_EDIT,
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_READONLY as u32);
-    set_font(edit, (11.0 * app.scale) as i32);
-}
-
-// ---------------------------------------------------------------- page proc (overview painting)
-
-unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let parent = GetParent(hwnd);
-    let app_ptr = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut App;
-    if app_ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let idx = (GetWindowLongPtrW(hwnd, GWLP_ID) - 200) as usize;
-    let app = &mut *app_ptr;
-
-    match msg {
-        // Controls live inside the page windows, so their WM_COMMAND /
-        // WM_NOTIFY notifications arrive here first — forward them to the
-        // main window, which owns all command handling.
-        WM_COMMAND => SendMessageW(parent, WM_COMMAND, wparam, lparam),
-        WM_NOTIFY => SendMessageW(parent, WM_NOTIFY, wparam, lparam),
-        WM_SIZE => {
-            if idx == TAB_OVERVIEW {
-                layout_overview(app, hwnd);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_PAINT => {
-            if idx == TAB_OVERVIEW {
-                paint_overview(app, hwnd);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_MOUSEMOVE => {
-            if idx == TAB_OVERVIEW {
-                let x = (lparam & 0xFFFF) as u16 as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-                app.mouse = (x, y);
-                let hit = hit_test(app, x, y);
-                if hit != app.hov_btn {
-                    app.hov_btn = hit;
-                    InvalidateRect(hwnd, std::ptr::null(), 1);
-                }
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_LBUTTONUP => {
-            if idx == TAB_OVERVIEW {
-                let x = (lparam & 0xFFFF) as u16 as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-                if let Some(id) = hit_test(app, x, y) {
-                    overview_click(app, id);
-                }
-            }
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-unsafe fn hit_test(app: &App, x: i32, y: i32) -> Option<i32> {
-    for &(id, bx, by, bw, bh) in &app.btn_rects {
-        if x >= bx && x < bx + bw && y >= by && y < by + bh {
-            return Some(id);
-        }
-    }
-    None
-}
-
-unsafe fn overview_click(app: &mut App, id: i32) {
-    match id {
-        OV_BASALT_START => {
-            let idx = SendMessageW(get_ctrl(app.pages[TAB_OVERVIEW], IDC_OV_PRESET_COMBO), CB_GETCURSEL, 0, 0) as usize;
-            let p = app.presets.get(idx).cloned().or_else(|| app.presets.first().cloned());
-            if let Some(p) = p {
-                do_launch(app, p);
-            } else {
-                msg_warn(app.hwnd, "No presets defined. Create one on the Launch tab.");
-            }
-        }
-        OV_BASALT_STOP => stop_service(app, "Basalt", BASALT_PORT, &["basalt.exe", "python.exe"]),
-        OV_BASALT_UI => open_url(&format!("http://127.0.0.1:{BASALT_PORT}")),
-        OV_BASALT_LOGS => {
-            let p = app.layout.basalt_log();
-            if let Some(dir) = p.parent() {
-                open_folder(dir);
-            }
-        }
-        OV_SEARX_START => start_searxng_worker(app),
-        OV_SEARX_STOP => stop_service(app, "SearXNG", SEARXNG_PORT, &["python.exe", "pythonw.exe"]),
-        OV_SEARX_UI => open_url(&format!("http://127.0.0.1:{SEARXNG_PORT}")),
-        OV_SEARX_LOGS => {
-            let p = app.layout.searxng_log();
-            if let Some(dir) = p.parent() {
-                open_folder(dir);
-            }
-        }
-        _ => {}
-    }
-}
-
-unsafe fn layout_overview(app: &mut App, page: HWND) {
-    let mut rc: RECT = std::mem::zeroed();
-    GetClientRect(page, &mut rc);
-    let pw = rc.right - rc.left;
-    let m = s(app, 16);
-
-    let card_h = s(app, 168);
-    let hw_y = m + card_h + s(app, 12);
-    let quick_y = hw_y + s(app, 56) + s(app, 12);
-    let quick_h = s(app, 84);
-    let bottom_y = quick_y + quick_h + s(app, 12);
-
-    let _ = MoveWindow(get_ctrl(page, IDC_OV_AUTOSTART), m, bottom_y, s(app, 230), s(app, 22), 1);
-    let _ = MoveWindow(get_ctrl(page, IDC_OV_MINIMIZE), m + s(app, 240), bottom_y, s(app, 200), s(app, 22), 1);
-    let _ = MoveWindow(get_ctrl(page, IDC_OV_DATA), pw - m - s(app, 160), bottom_y - s(app, 5), s(app, 160), s(app, 32), 1);
-
-    // quick launch row
-    let _ = MoveWindow(get_ctrl(page, IDC_OV_PRESET_COMBO), m + s(app, 110), quick_y + s(app, 26), s(app, 280), s(app, 300), 1);
-    let _ = MoveWindow(get_ctrl(page, IDC_OV_LAUNCH), m + s(app, 410), quick_y + s(app, 22), s(app, 170), s(app, 36), 1);
-}
-
-unsafe fn paint_overview(app: &mut App, page: HWND) {
-    let mut rc: RECT = std::mem::zeroed();
-    GetClientRect(page, &mut rc);
-    let pw = rc.right - rc.left;
-    let ph = rc.bottom - rc.top;
-
-    // double buffer
-    let hdc = GetDC(page);
-    let mem_dc = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, pw, ph);
-    let old_bmp = SelectObject(mem_dc, bmp as *mut _);
-
-    // background
-    fill_rect(mem_dc, 0, 0, pw, ph, theme::BG);
-
-    let m = s(app, 16);
-    let gap = s(app, 12);
-    let card_w = (pw - 2 * m - gap) / 2;
-    let card_h = s(app, 168);
-
-    app.btn_rects.clear();
-
-    let bs = basalt_status();
-    let ss = searxng_status();
-
-    // ---- service cards
-    draw_service_card(
-        app, mem_dc, m, m, card_w, card_h,
-        "Basalt — inference engine",
-        &bs,
-        &format!(
-            "Active release: {}  ·  {}  ·  API http://127.0.0.1:{}",
-            active_release(&app.layout).map(|r| r.tag).unwrap_or_else(|| "—".into()),
-            fmt_num(installed_models(&app.layout).len() as i64),
-            BASALT_PORT
-        ),
-        &[OV_BASALT_START, OV_BASALT_STOP, OV_BASALT_UI, OV_BASALT_LOGS],
-        ["Start", "Stop", "Open UI", "Logs"],
-    );
-    draw_service_card(
-        app, mem_dc, m + card_w + gap, m, card_w, card_h,
-        "SearXNG — metasearch",
-        &ss,
-        &if searxng::is_installed(&app.layout) {
-            format!("Web UI http://127.0.0.1:{}  ·  used by Pi web_search", SEARXNG_PORT)
-        } else {
-            "Not installed yet — open the Search tab to install it".to_string()
-        },
-        &[OV_SEARX_START, OV_SEARX_STOP, OV_SEARX_UI, OV_SEARX_LOGS],
-        ["Start", "Stop", "Open UI", "Logs"],
-    );
-
-    // ---- hardware strip
-    let hw_y = m + card_h + gap;
-    round_rect(mem_dc, m, hw_y, pw - 2 * m, s(app, 56), s(app, 8), theme::CARD, theme::CARD_BORDER);
-    let hw_text = if app.hw.probed {
-        format!(
-            "GPU: {}   ·   VRAM {} free of {}   ·   RAM {} free of {}   ·   Disk {} free",
-            if app.hw.gpu_name.is_empty() { "no NVIDIA GPU detected".to_string() } else { app.hw.gpu_name.clone() },
-            fmt_gib(app.hw.vram_free_gib),
-            fmt_gib(app.hw.vram_total_gib),
-            fmt_gib(app.hw.ram_free_gib),
-            fmt_gib(app.hw.ram_total_gib),
-            fmt_gib(app.hw.disk_free_gib),
-        )
-    } else {
-        "Probing hardware…".to_string()
-    };
-    draw_text_c(mem_dc, m, hw_y, pw - 2 * m, s(app, 56), &hw_text, theme::TEXT_DIM, false, s(app, 12));
-
-    // ---- quick launch card
-    let quick_y = hw_y + s(app, 56) + gap;
-    let quick_h = s(app, 84);
-    round_rect(mem_dc, m, quick_y, pw - 2 * m, quick_h, s(app, 8), theme::CARD, theme::CARD_BORDER);
-    draw_text(mem_dc, m + s(app, 16), quick_y + s(app, 10), s(app, 400), s(app, 20), "Quick launch", theme::TEXT, true, s(app, 13));
-    draw_text(mem_dc, m + s(app, 16), quick_y + s(app, 34), s(app, 400), s(app, 18), "Preset:", theme::TEXT_DIM, false, s(app, 11));
-
-    // ---- bottom hint
-    let bottom_y = quick_y + quick_h + gap;
-    let hint = format!("Data folder: {}", app.layout.app_root.display());
-    draw_text(mem_dc, m, bottom_y + s(app, 28), pw - 2 * m - s(app, 180), s(app, 18), &hint, theme::TEXT_DIM, false, s(app, 10));
-
-    // blit
-    let _ = BitBlt(hdc, 0, 0, pw, ph, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    let _ = DeleteObject(bmp as *mut _);
-    let _ = DeleteDC(mem_dc);
-    ReleaseDC(page, hdc);
-}
-
-unsafe fn draw_service_card(
-    app: &mut App,
-    hdc: HDC,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    title: &str,
-    st: &ServiceStatus,
-    sub: &str,
-    btn_ids: &[i32],
-    btn_labels: [&str; 4],
-) {
-    round_rect(hdc, x, y, w, h, s(app, 8), theme::CARD, theme::CARD_BORDER);
-
-    // title
-    draw_text(hdc, x + s(app, 16), y + s(app, 12), w - s(app, 32), s(app, 22), title, theme::TEXT, true, s(app, 14));
-
-    // status dot + text
-    let dot_cy = y + s(app, 52);
-    let (dot_color, status_text) = if st.running && st.internal {
-        (theme::GREEN, format!("Running — PID {}", st.pid.map(|p| p.to_string()).unwrap_or_default()))
-    } else if st.running {
-        (theme::YELLOW, format!("Running outside Beacon — PID {} (Beacon will not stop it)", st.pid.map(|p| p.to_string()).unwrap_or_default()))
-    } else {
-        (theme::TEXT_DIM, "Stopped".to_string())
-    };
-    fill_circle(hdc, x + s(app, 22), dot_cy, s(app, 6), dot_color);
-    draw_text(hdc, x + s(app, 36), dot_cy - s(app, 10), w - s(app, 52), s(app, 20), &status_text, theme::TEXT, false, s(app, 12));
-
-    // sub info
-    draw_text(hdc, x + s(app, 16), y + s(app, 72), w - s(app, 32), s(app, 18), sub, theme::TEXT_DIM, false, s(app, 11));
-
-    // buttons
-    let bw = s(app, 104);
-    let bh = s(app, 34);
-    let by = y + h - bh - s(app, 16);
-    let mut bx = x + s(app, 16);
-    let spacing = s(app, 10);
-    for (i, &id) in btn_ids.iter().enumerate() {
-        let enabled = match i {
-            0 => !st.running,          // Start
-            1 => st.running && st.internal, // Stop
-            _ => true,
-        };
-        let hovered = app.hov_btn == Some(id) && enabled;
-        let fill = if !enabled {
-            theme::PANEL
-        } else if hovered {
-            theme::HOVER
-        } else {
-            match i {
-                0 => theme::CARD,
-                _ => theme::CARD,
-            }
-        };
-        round_rect(hdc, bx, by, bw, bh, s(app, 6), fill, if enabled { theme::CARD_BORDER } else { theme::PANEL });
-        let text_color = if !enabled {
-            theme::TEXT_DIM
-        } else {
-            match i {
-                0 => theme::GREEN,
-                1 => theme::RED,
-                2 => theme::BLUE,
-                _ => theme::TEXT,
-            }
-        };
-        draw_text_c(hdc, bx, by, bw, bh, btn_labels[i], text_color, false, s(app, 11));
-        app.btn_rects.push((id, bx, by, bw, bh));
-        bx += bw + spacing;
-    }
-}
-
-// ---------------------------------------------------------------- layout
-
-unsafe fn layout_pages(app: &mut App) {
-    let mut rc: RECT = std::mem::zeroed();
-    GetClientRect(app.hwnd, &mut rc);
-    let cw = rc.right - rc.left;
-    let ch = rc.bottom - rc.top;
-
-    let tab_h = s(app, 34);
-    let sb_h = 26;
-    let px = s(app, 8);
-    let py = s(app, 8) + tab_h;
-    let pw = cw - 2 * s(app, 8);
-    let ph = ch - py - sb_h - s(app, 8);
-
-    let _ = MoveWindow(app.tabs, s(app, 8), s(app, 8), cw - 2 * s(app, 8), tab_h - s(app, 6), 1);
-    let _ = MoveWindow(app.statusbar, 0, ch - sb_h, cw, sb_h, 1);
-    // status bar parts: text | message
-    let parts = [cw - s(app, 340), cw];
-    let _ = SendMessageW(app.statusbar, SB_SETPARTS, 2, parts.as_ptr() as LPARAM);
-
-    for i in 0..TAB_COUNT {
-        let _ = MoveWindow(app.pages[i], px, py, pw, ph, 1);
-    }
-
-    // ---- launch tab layout
-    let page = app.pages[TAB_LAUNCH];
-    let m = s(app, 16);
-    let left_w = s(app, 250);
-    let top = m;
-    let list_h = (ph - top - s(app, 210)).max(s(app, 100));
-    let _ = MoveWindow(get_ctrl(page, IDC_LAUNCH_PRESET_LABEL), m, top, left_w, s(app, 20), 1);
-    let _ = MoveWindow(get_ctrl(page, IDC_LAUNCH_PRESET_LIST), m, top + s(app, 24), left_w, list_h, 1);
-    let mut by = top + s(app, 24) + list_h + s(app, 12);
-    for id in [IDC_LAUNCH_SAVE, IDC_LAUNCH_SAVEAS, IDC_LAUNCH_DELETE, IDC_LAUNCH_FROM_CFG] {
-        let _ = MoveWindow(get_ctrl(page, id), m, by, left_w, s(app, 30), 1);
-        by += s(app, 36);
-    }
-    let _ = MoveWindow(get_ctrl(page, IDC_LAUNCH_PI_SYNC), m, by + s(app, 6), left_w, s(app, 22), 1);
-
-    // right column
-    let rx = m + left_w + s(app, 24);
-    let rw = pw - (rx - m) - m;
-    let col2 = s(app, 240);
-    let mut ry = top;
-    let field_h = s(app, 26);
-    let label_h = s(app, 18);
-
-    let put = |app: &App, page: HWND, label_id: i32, edit_id: u32, x: i32, y: i32, w: i32| {
-        let _ = MoveWindow(get_ctrl(page, label_id as u32), x, y, w, label_h, 1);
-        let _ = MoveWindow(get_ctrl(page, edit_id), x, y + label_h + s(app, 2), w, field_h, 1);
-    };
-    put(app, page, 900, IDC_LAUNCH_MODEL_COMBO, rx, ry, rw);
-    ry += label_h + field_h + s(app, 10);
-    put(app, page, 901, IDC_LAUNCH_CONTEXT, rx, ry, col2);
-    put(app, page, 902, IDC_LAUNCH_KV_COMBO, rx + col2 + s(app, 16), ry, col2);
-    ry += label_h + field_h + s(app, 10);
-    let third = (rw - 2 * s(app, 16)) / 3;
-    put(app, page, 903, IDC_LAUNCH_TEMP, rx, ry, third);
-    put(app, page, 904, IDC_LAUNCH_TOPP, rx + third + s(app, 16), ry, third);
-    put(app, page, 905, IDC_LAUNCH_TOPK, rx + 2 * (third + s(app, 16)), ry, third);
-    ry += label_h + field_h + s(app, 10);
-    put(app, page, 906, IDC_LAUNCH_REASON, rx, ry, col2);
-    put(app, page, 907, IDC_LAUNCH_MAXRUN, rx + col2 + s(app, 16), ry, col2);
-    ry += label_h + field_h + s(app, 10);
-    put(app, page, 908, IDC_LAUNCH_RAMRES, rx, ry, third);
-    put(app, page, 909, IDC_LAUNCH_VRAMRES, rx + third + s(app, 16), ry, third);
-    put(app, page, 910, IDC_LAUNCH_RESBUDGET, rx + 2 * (third + s(app, 16)), ry, third);
-    ry += label_h + field_h + s(app, 10);
-    let _ = MoveWindow(get_ctrl(page, IDC_LAUNCH_FITMAX), rx, ry, rw, s(app, 22), 1);
-    ry += s(app, 28);
-    let _ = MoveWindow(get_ctrl(page, 911), rx, ry, rw, label_h, 1);
-    ry += label_h + s(app, 4);
-    let warn_h = (ph - ry - s(app, 64)).max(s(app, 60));
-    let _ = MoveWindow(get_ctrl(page, IDC_LAUNCH_WARNINGS), rx, ry, rw, warn_h, 1);
-    ry += warn_h + s(app, 12);
-    let _ = MoveWindow(get_ctrl(page, IDC_LAUNCH_GO), rx + rw - s(app, 180), ry, s(app, 180), s(app, 38), 1);
-
-    // ---- models tab layout
-    let page = app.pages[TAB_MODELS];
-    let mut x = m;
-    let ty = m;
-    let _ = MoveWindow(get_ctrl(page, IDC_LIB_ONLYFIT), x, ty, s(app, 140), s(app, 22), 1);
-    x += s(app, 152);
-    for (id, w) in [(IDC_LIB_REFRESH, 90u32), (IDC_LIB_DOWNLOAD, 160), (IDC_LIB_INSTALL, 200)] {
-        let _ = MoveWindow(get_ctrl(page, id), x, ty - s(app, 3), s(app, w as i32), s(app, 30), 1);
-        x += s(app, w as i32) + s(app, 10);
-    }
-    let _ = MoveWindow(get_ctrl(page, IDC_LIB_STATUS), x, ty + s(app, 2), (pw - x - m).max(s(app, 100)), s(app, 24), 1);
-    let mut x2 = m;
-    for (id, w) in [(IDC_LIB_DELETE, 170u32), (IDC_LIB_IMPORT, 180), (IDC_LIB_OPEN, 165), (IDC_LIB_OPEN_DL, 175)] {
-        let _ = MoveWindow(get_ctrl(page, id), x2, ty + s(app, 40), s(app, w as i32), s(app, 30), 1);
-        x2 += s(app, w as i32) + s(app, 10);
-    }
-    let detail_h = s(app, 64);
-    let list_y = ty + s(app, 80);
-    let _ = MoveWindow(get_ctrl(page, IDC_LIB_LIST), m, list_y, pw - 2 * m, ph - list_y - m - detail_h, 1);
-    let _ = MoveWindow(get_ctrl(page, IDC_LIB_DETAIL), m, ph - m - detail_h, pw - 2 * m, detail_h, 1);
-
-    // ---- search (SearXNG) tab layout
-    let page = app.pages[TAB_SEARCH];
-    let _ = MoveWindow(get_ctrl(page, IDC_SRX_INFO), m, m, pw - 2 * m, s(app, 46), 1);
-    let sy = m + s(app, 54);
-    let mut sx = m;
-    for (id, w) in [
-        (IDC_SRX_START, 130u32),
-        (IDC_SRX_STOP, 110),
-        (IDC_SRX_OPEN_UI, 120),
-        (IDC_SRX_SETTINGS, 150),
-        (IDC_SRX_FOLDER, 120),
-    ] {
-        let _ = MoveWindow(get_ctrl(page, id), sx, sy, s(app, w as i32), s(app, 32), 1);
-        sx += s(app, w as i32) + s(app, 10);
-    }
-    let sy2 = sy + s(app, 42);
-    let mut sx2 = m;
-    for (id, w) in [
-        (IDC_SRX_INSTALL, 175u32),
-        (IDC_SRX_CHECK, 160),
-        (IDC_SRX_REPAIR, 175),
-    ] {
-        let _ = MoveWindow(get_ctrl(page, id), sx2, sy2, s(app, w as i32), s(app, 32), 1);
-        sx2 += s(app, w as i32) + s(app, 10);
-    }
-    let dy = sy2 + s(app, 44);
-    let _ = MoveWindow(get_ctrl(page, IDC_SRX_DETAIL), m, dy, pw - 2 * m, ph - (dy - m) - m, 1);
-
-    // ---- versions tab layout
-    let page = app.pages[TAB_VERSIONS];
-    let _ = MoveWindow(get_ctrl(page, IDC_VER_INFO), m, m, pw - 2 * m, s(app, 22), 1);
-    let _ = MoveWindow(get_ctrl(page, IDC_VER_LIST), m, m + s(app, 32), pw - 2 * m, ph - m - s(app, 32) - s(app, 52), 1);
-    let mut x = m;
-    let by = ph - m - s(app, 34);
-    for (id, w) in [(IDC_VER_ACTIVATE, 160u32), (IDC_VER_CHECK, 170), (IDC_VER_OPEN, 190), (IDC_VER_CLEAN, 190)] {
-        let _ = MoveWindow(get_ctrl(page, id), x, by, s(app, w as i32), s(app, 32), 1);
-        x += s(app, w as i32) + s(app, 10);
-    }
-
-    // ---- logs tab layout
-    let page = app.pages[TAB_LOGS];
-    let _ = MoveWindow(get_ctrl(page, IDC_LOG_LABEL), m, m + s(app, 4), s(app, 70), s(app, 20), 1);
-    let _ = MoveWindow(get_ctrl(page, IDC_LOG_SOURCE), m + s(app, 78), m, s(app, 200), s(app, 400), 1);
-    let _ = MoveWindow(get_ctrl(page, IDC_LOG_OPEN), m + s(app, 292), m - s(app, 3), s(app, 120), s(app, 30), 1);
-    let _ = MoveWindow(get_ctrl(page, IDC_LOG_EDIT), m, m + s(app, 40), pw - 2 * m, ph - 2 * m - s(app, 40), 1);
-}
-
-unsafe fn get_ctrl(page: HWND, id: u32) -> HWND {
-    GetDlgItem(page, id as i32)
-}
-
-// ---------------------------------------------------------------- status / timers
-
-unsafe fn update_status_texts(app: &mut App) {
-    let bs = basalt_status();
-    let ss = searxng_status();
-    let fmt_status = |st: &ServiceStatus, name: &str| -> String {
-        let pid = st.pid.unwrap_or_default();
-        if !st.running {
-            format!("{name}: stopped")
-        } else if st.internal {
-            format!("{name}: running (PID {pid})")
-        } else if st.image.is_empty() {
-            format!("{name}: running outside Beacon (PID {pid}) — not managed")
-        } else {
-            format!("{name}: running outside Beacon — port owned by '{}' (PID {pid})", st.image)
-        }
-    };
-    let left = format!("{}   |   {}", fmt_status(&bs, "Basalt"), fmt_status(&ss, "SearXNG"));
-    let busy = if app.busy { "  ·  working…" } else { "" };
-    let right = format!("{}{}", app.last_msg, busy);
-    let lt = ws(&left);
-    let rt = ws(&right);
-    SendMessageW(app.statusbar, SB_SETTEXTW, 0, lt.as_ptr() as LPARAM);
-    SendMessageW(app.statusbar, SB_SETTEXTW, 1, rt.as_ptr() as LPARAM);
-}
-
-unsafe fn tick_status(app: &mut App) {
-    app.status_tick += 1;
-    if app.status_tick % 10 == 1 && !app.busy {
-        // probe hardware off the UI thread
+        app.update_status_cached();
+        app.refresh_search_info();
+        app.refresh_setup_hint();
+        // initial async loads
         let layout = app.layout.clone();
-        spawn_worker(app.hwnd, move || WorkerResult::Hw { hw: detect_hardware(&layout) });
+        app.spawn_worker(move || WorkerResult::Hw { hw: detect_hardware(&layout) });
+        app.refresh_library();
+        app.refresh_releases();
+        app
     }
-    update_status_texts(app);
-    if IsWindowVisible(app.pages[TAB_OVERVIEW]) != 0 {
-        InvalidateRect(app.pages[TAB_OVERVIEW], std::ptr::null(), 1);
-    }
-}
 
-unsafe fn tick_log(app: &mut App) {
-    let path = LOG_SOURCES[app.log_source].1(&app.layout);
-    let text = tail_file(&path, 400);
-    if text != app.log_cache {
-        app.log_cache = text.clone();
-        let edit = get_ctrl(app.pages[TAB_LOGS], IDC_LOG_EDIT);
-        if !edit.is_null() && IsWindowVisible(app.pages[TAB_LOGS]) != 0 {
-            let t = ws(&text);
-            SendMessageW(edit, WM_SETTEXT, 0, t.as_ptr() as LPARAM);
-            SendMessageW(edit, EM_SETSEL, -1isize as usize, -1isize);
-            SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    fn record(&mut self, key: &str, rect: egui::Rect) {
+        if self.debug_state {
+            self.debug_rects.insert(
+                key.to_string(),
+                [rect.min.x, rect.min.y, rect.width(), rect.height()],
+            );
         }
     }
-}
 
-// ---------------------------------------------------------------- commands
+    fn spawn_worker<F>(&self, f: F)
+    where
+        F: FnOnce() -> WorkerResult + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let r = f();
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+    }
 
-unsafe fn handle_command(app: &mut App, hwnd: HWND, id: u32, code: u32) {
-    match id {
-        IDC_OV_AUTOSTART => {
-            let checked = SendMessageW(get_ctrl(app.pages[TAB_OVERVIEW], IDC_OV_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-            match set_autostart(checked) {
-                Ok(()) => app.last_msg = if checked { "Autostart enabled".into() } else { "Autostart disabled".into() },
-                Err(e) => app.last_msg = format!("Autostart change failed: {e}"),
-            }
-            update_status_texts(app);
+    fn update_status_cached(&mut self) {
+        self.bs = basalt_status();
+        self.ss = searxng_status();
+    }
+
+    // ------------------------------------------------------------ dialogs
+
+    fn info(&mut self, text: &str, title: &str) {
+        self.dialog = Some(Dialog::Info {
+            title: title.to_string(),
+            text: text.to_string(),
+            kind: MsgKind::Info,
+            on_ok: None,
+        });
+    }
+    fn error(&mut self, text: &str) {
+        self.dialog = Some(Dialog::Info {
+            title: "Beacon".into(),
+            text: text.to_string(),
+            kind: MsgKind::Error,
+            on_ok: None,
+        });
+    }
+    fn warn(&mut self, text: &str) {
+        self.dialog = Some(Dialog::Info {
+            title: "Beacon".into(),
+            text: text.to_string(),
+            kind: MsgKind::Warn,
+            on_ok: None,
+        });
+    }
+    fn confirm(&mut self, title: &str, text: &str, on_yes: PendingAction) {
+        self.dialog = Some(Dialog::Confirm {
+            title: title.to_string(),
+            text: text.to_string(),
+            on_yes,
+            on_no: None,
+        });
+    }
+    fn confirm_no(&mut self, title: &str, text: &str, on_yes: PendingAction, on_no: PendingAction) {
+        self.dialog = Some(Dialog::Confirm {
+            title: title.to_string(),
+            text: text.to_string(),
+            on_yes,
+            on_no: Some(on_no),
+        });
+    }
+    fn input(&mut self, title: &str, prompt: &str, on_ok: PendingAction) {
+        self.dialog = Some(Dialog::Input {
+            title: title.to_string(),
+            prompt: prompt.to_string(),
+            value: String::new(),
+            on_ok,
+        });
+        self.input_focus_pending = true;
+    }
+
+    fn progress_open(&self) -> bool {
+        self.dl.is_some() || self.setup_mode
+    }
+
+    fn close_progress(&mut self) {
+        self.setup_mode = false;
+        self.dl = None;
+        self.dl_dest = None;
+    }
+
+    // ------------------------------------------------------------ timers
+
+    fn tick_status(&mut self) {
+        self.status_tick += 1;
+        if self.status_tick % 10 == 1 && !self.busy && self.tab == TAB_OVERVIEW {
+            let layout = self.layout.clone();
+            self.spawn_worker(move || WorkerResult::Hw { hw: detect_hardware(&layout) });
         }
-        IDC_OV_MINIMIZE => {
-            let checked = SendMessageW(get_ctrl(app.pages[TAB_OVERVIEW], IDC_OV_MINIMIZE), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-            app.settings.start_minimized = checked;
-            let _ = save_app_settings(&app.layout, &app.settings);
-            app.last_msg = if checked { "Start minimized enabled".into() } else { "Start minimized disabled".into() };
-            update_status_texts(app);
+        self.update_status_cached();
+        if self.status_tick % 10 == 1 {
+            self.refresh_setup_hint();
         }
-        IDC_OV_DATA => {
-            open_folder(&app.layout.app_root);
+    }
+
+    fn tick_log(&mut self) {
+        let path = LOG_SOURCES[self.log_source].1(&self.layout);
+        let text = tail_file(&path, 400);
+        if text != self.log_cache {
+            self.log_cache = text;
         }
-        IDC_OV_LAUNCH => {
-            let idx = SendMessageW(get_ctrl(app.pages[TAB_OVERVIEW], IDC_OV_PRESET_COMBO), CB_GETCURSEL, 0, 0) as usize;
-            let p = app.presets.get(idx).cloned().or_else(|| app.presets.first().cloned());
-            match p {
-                Some(p) => do_launch(app, p),
-                None => msg_warn(hwnd, "No presets defined. Create one on the Launch tab."),
-            }
-        }
-        IDC_LAUNCH_PRESET_LIST => {
-            if code == LBN_SELCHANGE as u32 {
-                let idx = SendMessageW(get_ctrl(app.pages[TAB_LAUNCH], IDC_LAUNCH_PRESET_LIST), LB_GETCURSEL, 0, 0) as usize;
-                select_preset(app, idx);
-            }
-        }
-        IDC_LAUNCH_SAVE => save_current_preset(app),
-        IDC_LAUNCH_SAVEAS => {
-            if let Some(name) = input_box(hwnd, "Save preset as", "Preset name:", "") {
-                let name = name.trim().to_string();
-                if !name.is_empty() {
-                    let mut p = preset_from_editor(app);
-                    p.name = name.clone();
-                    if !app.presets.iter().any(|x| x.name == name) {
-                        app.presets.push(p);
+    }
+
+    fn tick_download(&mut self) {
+        let dl = match self.dl.clone() {
+            Some(d) => d,
+            None => return,
+        };
+        match dl.state() {
+            DlState::Done => {
+                if self.dl_kind == DlKind::Model {
+                    if let Some(dest) = self.dl_dest.clone() {
+                        let part = dl.dest.clone();
+                        let _ = std::fs::rename(&part, &dest);
+                        self.dl = None;
+                        self.dl_dest = None;
+                        self.busy = false;
+                        let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                        let text = format!(
+                            "Download complete: {name} ({})\n\nInstall it into the models folder now?",
+                            fmt_bytes(size)
+                        );
+                        self.confirm_no(
+                            "Install model",
+                            &text,
+                            PendingAction::InstallDownload(dest.clone()),
+                            PendingAction::KeepDownload(dest.clone()),
+                        );
+                        self.refresh_library();
                     }
-                    match save_presets(&app.layout, &app.presets) {
-                        Ok(()) => {
-                            fill_preset_list(app);
-                            select_preset_name(app, &name);
-                            app.last_msg = format!("Preset '{name}' saved");
-                        }
-                        Err(e) => app.last_msg = format!("Save failed: {e}"),
+                }
+            }
+            DlState::Cancelled => {
+                self.dl = None;
+                self.dl_dest = None;
+                self.handle_worker_result(WorkerResult::Info {
+                    msg: "Download cancelled — the partial file is kept and the next attempt resumes.".into(),
+                });
+            }
+            DlState::Failed(e) => {
+                self.dl = None;
+                self.dl_dest = None;
+                self.handle_worker_result(WorkerResult::UpdateError { msg: e });
+            }
+            DlState::Running => {}
+        }
+    }
+
+    // ------------------------------------------------------------ close/exit
+
+    fn shutdown_services(&mut self) {
+        let pids: Vec<u32> = spawned_pids().into_iter().collect();
+        for pid in pids {
+            let _ = stop_process_tree(pid, &[]);
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        self.shutdown_services();
+        if let Some(t) = self.tray.take() {
+            t.shutdown();
+        }
+    }
+
+    // ------------------------------------------------------------ worker results
+
+    fn handle_worker_result(&mut self, r: WorkerResult) {
+        match r {
+            WorkerResult::ServiceStarted { name } => {
+                self.busy = false;
+                self.last_msg = format!("{name} started");
+                self.update_status_cached();
+                self.refresh_search_info();
+            }
+            WorkerResult::ServiceStopped { name } => {
+                self.busy = false;
+                self.last_msg = format!("{name} stopped");
+                self.update_status_cached();
+                self.refresh_search_info();
+            }
+            WorkerResult::ServiceError { name, msg } => {
+                self.busy = false;
+                self.last_msg = msg.clone();
+                self.update_status_cached();
+                self.error(&format!("{name}: {msg}"));
+            }
+            WorkerResult::Library { lib, hw } => {
+                self.lib_filtering = false;
+                if hw.probed {
+                    self.hw = hw.clone();
+                }
+                self.lib = lib;
+                self.lib_sel = None;
+                self.refresh_setup_hint();
+                if self.hw.probed && !hw.probed {
+                    // The library was built before the hardware probe finished;
+                    // rebuild it once with real GPU/RAM numbers.
+                    self.refresh_library();
+                }
+            }
+            WorkerResult::Releases { rels } => {
+                self.releases = rels;
+                self.rel_sel = None;
+            }
+            WorkerResult::CleanupReport { report } => {
+                self.busy = false;
+                let mut lines = vec![format!(
+                    "Removed: {}",
+                    if report.removed.is_empty() {
+                        "nothing".to_string()
+                    } else {
+                        report.removed.join(", ")
                     }
-                    update_status_texts(app);
+                )];
+                for (tag, reason) in &report.retained {
+                    lines.push(format!("Kept {tag} — {reason}"));
+                }
+                if !report.copied_configs.is_empty() {
+                    lines.push(format!(
+                        "Copied release-only config(s) to the stable root: {}",
+                        report.copied_configs.join(", ")
+                    ));
+                }
+                self.last_msg = "Cleanup finished".into();
+                self.update_status_cached();
+                self.info(&lines.join("\n"), "Cleanup report");
+                self.refresh_releases();
+                self.refresh_setup_hint();
+            }
+            WorkerResult::UpdateFound { rel, up_to_date } => {
+                self.busy = false;
+                if up_to_date {
+                    self.last_msg = "You are on the latest version".into();
+                    self.update_status_cached();
+                    self.info("Beacon is up to date with the latest GitHub release.", "Beacon");
+                } else {
+                    self.pending_update = Some(rel);
+                    self.prompt_install_update();
                 }
             }
-        }
-        IDC_LAUNCH_DELETE => {
-            let idx = match app.sel_preset {
-                Some(i) => i,
-                None => return,
-            };
-            if idx < app.presets.len() {
-                let name = app.presets[idx].name.clone();
-                if msg_confirm(hwnd, &format!("Delete preset '{name}'?"), "Beacon") {
-                    app.presets.remove(idx);
-                    let _ = save_presets(&app.layout, &app.presets);
-                    fill_preset_list(app);
-                    select_preset(app, 0);
-                    app.last_msg = format!("Preset '{name}' deleted");
-                    update_status_texts(app);
+            WorkerResult::UpdateError { msg } => {
+                self.busy = false;
+                self.last_msg = msg.clone();
+                self.update_status_cached();
+                if self.dl_kind == DlKind::Update && self.dl.is_some() {
+                    self.close_progress();
+                }
+                self.error(&msg);
+            }
+            WorkerResult::PiSync { msg } => {
+                self.busy = false;
+                self.last_msg = msg.clone();
+                self.update_status_cached();
+                self.info(&msg, "Beacon");
+            }
+            WorkerResult::Info { msg } => {
+                self.busy = false;
+                let was_update = self.dl_kind == DlKind::Update && self.dl.is_some();
+                if was_update {
+                    self.close_progress();
+                    self.refresh_releases();
+                    self.refresh_setup_hint();
+                }
+                if !msg.is_empty() {
+                    self.last_msg = msg.clone();
+                    self.update_status_cached();
+                    self.info(&msg, "Beacon");
                 }
             }
-        }
-        IDC_LAUNCH_FROM_CFG => {
-            let filter = "Basalt configs\0*.json\0All files\0*.*\0";
-            if let Some(path) = open_file_dialog(hwnd, "Choose a Basalt config file", filter) {
-                let p = PathBuf::from(&path);
-                match launch_existing_config(&app.layout, &p) {
-                    Ok(cfg) => start_basalt_worker(app, cfg),
-                    Err(e) => {
-                        app.last_msg = e.clone();
-                        update_status_texts(app);
-                        msg_error(hwnd, &e);
-                    }
+            WorkerResult::Hw { hw } => {
+                let was_probed = self.hw.probed;
+                self.hw = hw;
+                if !was_probed && self.hw.probed {
+                    self.refresh_library();
                 }
             }
-        }
-        IDC_LAUNCH_PI_SYNC => {
-            let checked = SendMessageW(get_ctrl(app.pages[TAB_LAUNCH], IDC_LAUNCH_PI_SYNC), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-            app.settings.pi_sync = checked;
-            let _ = save_app_settings(&app.layout, &app.settings);
-        }
-        IDC_LAUNCH_GO => {
-            let p = preset_from_editor(app);
-            do_launch(app, p);
-        }
-        IDC_LIB_REFRESH => refresh_library(app),
-        IDC_LIB_ONLYFIT => {
-            app.lib_only_fit = SendMessageW(get_ctrl(app.pages[TAB_MODELS], IDC_LIB_ONLYFIT), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-            app.lib_sel = None;
-            fill_library_list(app);
-        }
-        IDC_LIB_DOWNLOAD => download_selected(app),
-        IDC_LIB_INSTALL => install_selected_download(app),
-        IDC_LIB_DELETE => delete_selected_model(app),
-        IDC_LIB_IMPORT => import_models_from_folder(app),
-        IDC_LIB_OPEN => {
-            let _ = std::fs::create_dir_all(app.layout.models_dir());
-            open_folder(&app.layout.models_dir());
-        }
-        IDC_LIB_OPEN_DL => {
-            let _ = std::fs::create_dir_all(app.layout.downloads_dir());
-            open_folder(&app.layout.downloads_dir());
-        }
-        IDC_SRX_START => start_searxng_worker(app),
-        IDC_SRX_STOP => stop_service(app, "SearXNG", SEARXNG_PORT, &["python.exe", "pythonw.exe"]),
-        IDC_SRX_INSTALL => start_searxng_install(app, None),
-        IDC_SRX_CHECK => check_searxng_updates(app),
-        IDC_SRX_REPAIR => repair_searxng_deps(app),
-        IDC_SRX_OPEN_UI => open_url(&format!("http://127.0.0.1:{SEARXNG_PORT}")),
-        IDC_SRX_SETTINGS => {
-            if app.layout.searxng_settings().is_file() {
-                open_folder(&app.layout.searxng_settings());
-            } else {
-                msg_info(app.hwnd, "SearXNG settings.yml does not exist yet. Install SearXNG first.", "Beacon");
-            }
-        }
-        IDC_SRX_FOLDER => {
-            let _ = std::fs::create_dir_all(&app.layout.searxng_root);
-            open_folder(&app.layout.searxng_root);
-        }
-        IDC_VER_ACTIVATE => activate_selected_release(app),
-        IDC_VER_CHECK => check_for_updates(app),
-        IDC_VER_OPEN => open_folder(&app.layout.releases_dir()),
-        IDC_VER_CLEAN => clean_up_releases(app),
-        IDC_LOG_SOURCE => {
-            if code == CBN_SELCHANGE as u32 {
-                app.log_source = SendMessageW(get_ctrl(app.pages[TAB_LOGS], IDC_LOG_SOURCE), CB_GETCURSEL, 0, 0) as usize;
-                app.log_cache.clear();
-                tick_log(app);
-            }
-        }
-        IDC_LOG_OPEN => {
-            let path = LOG_SOURCES[app.log_source].1(&app.layout);
-            if let Some(dir) = path.parent() {
-                open_folder(dir);
-            }
-        }
-        _ => {}
-    }
-}
-
-unsafe fn handle_notify(app: &mut App, lparam: LPARAM) {
-    let nmhdr = *(lparam as *const NMHDR);
-    if nmhdr.code == TCN_SELCHANGE && nmhdr.hwndFrom == app.tabs {
-        let idx = SendMessageW(app.tabs, TCM_GETCURSEL, 0, 0) as usize;
-        select_tab(app, idx);
-        return;
-    }
-    if nmhdr.code == LVN_ITEMCHANGED && nmhdr.hwndFrom == get_ctrl(app.pages[TAB_MODELS], IDC_LIB_LIST) && !app.lib_filtering {
-        let nlv = *(lparam as *const NMLISTVIEW);
-        app.lib_sel = if nlv.iItem >= 0 { Some(nlv.iItem as usize) } else { None };
-        update_lib_detail(app);
-    }
-    if nmhdr.code == NM_DBLCLK && nmhdr.hwndFrom == get_ctrl(app.pages[TAB_MODELS], IDC_LIB_LIST) {
-        let nlv = *(lparam as *const NMLISTVIEW);
-        if nlv.iItem >= 0 {
-            app.lib_sel = Some(nlv.iItem as usize);
-            download_selected(app);
-        }
-    }
-}
-
-unsafe fn select_tab(app: &mut App, idx: usize) {
-    if idx >= TAB_COUNT {
-        return;
-    }
-    for i in 0..TAB_COUNT {
-        ShowWindow(app.pages[i], if i == idx { SW_SHOW } else { SW_HIDE });
-    }
-    match idx {
-        TAB_MODELS => fill_library_list(app),
-        TAB_VERSIONS => fill_versions_list(app),
-        TAB_SEARCH => refresh_search_info(app),
-        TAB_LOGS => {
-            app.log_cache.clear();
-            tick_log(app);
-        }
-        TAB_OVERVIEW => { InvalidateRect(app.pages[TAB_OVERVIEW], std::ptr::null(), 1); }
-        _ => {}
-    }
-}
-
-unsafe fn handle_tray_cmd(app: &mut App, cmd: u32) {
-    match cmd {
-        TRAY_SHOW => {
-            ShowWindow(app.hwnd, SW_RESTORE);
-            SetForegroundWindow(app.hwnd);
-        }
-        TRAY_BASALT_UI => open_url(&format!("http://127.0.0.1:{BASALT_PORT}")),
-        TRAY_SEARX_UI => open_url(&format!("http://127.0.0.1:{SEARXNG_PORT}")),
-        TRAY_AUTOSTART => {
-            let on = !autostart_enabled();
-            match set_autostart(on) {
-                Ok(()) => {
-                    app.last_msg = if on { "Autostart enabled".into() } else { "Autostart disabled".into() };
+            WorkerResult::Setup { msg, err } => {
+                self.busy = false;
+                self.setup_mode = false;
+                self.close_progress();
+                self.last_msg = if err {
+                    format!("Setup failed: {}", msg.lines().next().unwrap_or(""))
+                } else {
+                    msg.clone()
+                };
+                self.update_status_cached();
+                self.refresh_library();
+                self.refresh_releases();
+                self.refresh_search_info();
+                self.refresh_setup_hint();
+                if err {
+                    self.error(&msg);
+                } else if !msg.is_empty() {
+                    self.info(&msg, "Beacon");
                 }
-                Err(e) => app.last_msg = format!("Autostart change failed: {e}"),
             }
-            update_status_texts(app);
-        }
-        TRAY_MINIMIZE => {
-            app.settings.start_minimized = !app.settings.start_minimized;
-            let _ = save_app_settings(&app.layout, &app.settings);
-            let cb = get_ctrl(app.pages[TAB_OVERVIEW], IDC_OV_MINIMIZE);
-            if !cb.is_null() {
-                SendMessageW(
-                    cb,
-                    BM_SETCHECK,
-                    if app.settings.start_minimized { BST_CHECKED as usize } else { BST_UNCHECKED as usize },
-                    0,
-                );
-            }
-        }
-        TRAY_EXIT => {
-            shutdown(app);
-            DestroyWindow(app.hwnd);
-        }
-        _ => {}
-    }
-}
-
-// ---------------------------------------------------------------- worker plumbing
-
-unsafe fn post_result(hwnd: HWND, r: WorkerResult) {
-    PostMessageW(hwnd, WM_RESULT, 0, Box::into_raw(Box::new(r)) as isize);
-}
-
-unsafe fn spawn_worker<F>(hwnd: HWND, f: F)
-where
-    F: FnOnce() -> WorkerResult + Send + 'static,
-{
-    let h = hwnd as isize;
-    std::thread::spawn(move || {
-        let r = f();
-        unsafe { post_result(h as HWND, r) };
-    });
-}
-
-unsafe fn handle_worker_result(app: &mut App, r: WorkerResult) {
-    match r {
-        WorkerResult::ServiceStarted { name } => {
-            app.busy = false;
-            app.last_msg = format!("{name} started");
-            update_status_texts(app);
-            if IsWindowVisible(app.pages[TAB_OVERVIEW]) != 0 {
-                InvalidateRect(app.pages[TAB_OVERVIEW], std::ptr::null(), 1);
-            }
-        }
-        WorkerResult::ServiceStopped { name } => {
-            app.busy = false;
-            app.last_msg = format!("{name} stopped");
-            update_status_texts(app);
-            if IsWindowVisible(app.pages[TAB_OVERVIEW]) != 0 {
-                InvalidateRect(app.pages[TAB_OVERVIEW], std::ptr::null(), 1);
-            }
-        }
-        WorkerResult::ServiceError { name, msg } => {
-            app.busy = false;
-            app.last_msg = msg.clone();
-            update_status_texts(app);
-            msg_error(app.hwnd, &format!("{name}: {msg}"));
-        }
-        WorkerResult::Library { lib, hw } => {
-            app.lib_filtering = false;
-            app.lib = lib;
-            app.hw = hw;
-            app.lib_sel = None;
-            fill_library_list(app);
-        }
-        WorkerResult::Releases { rels } => {
-            app.releases = rels;
-            fill_versions_list(app);
-        }
-        WorkerResult::CleanupReport { report } => {
-            app.busy = false;
-            let mut lines = vec![format!(
-                "Removed: {}",
-                if report.removed.is_empty() { "nothing".to_string() } else { report.removed.join(", ") }
-            )];
-            for (tag, reason) in &report.retained {
-                lines.push(format!("Kept {tag} — {reason}"));
-            }
-            if !report.copied_configs.is_empty() {
-                lines.push(format!(
-                    "Copied release-only config(s) to the stable root: {}",
-                    report.copied_configs.join(", ")
-                ));
-            }
-            app.last_msg = "Cleanup finished".into();
-            update_status_texts(app);
-            msg_info(app.hwnd, &lines.join("\n"), "Cleanup report");
-            refresh_releases(app);
-        }
-        WorkerResult::UpdateFound { rel, up_to_date } => {
-            app.busy = false;
-            if up_to_date {
-                app.last_msg = "You are on the latest version".into();
-                update_status_texts(app);
-                msg_info(app.hwnd, "Beacon is up to date with the latest GitHub release.", "Beacon");
-            } else {
-                app.pending_update = Some(rel);
-                prompt_install_update(app);
-            }
-        }
-        WorkerResult::UpdateError { msg } => {
-            app.busy = false;
-            app.last_msg = msg.clone();
-            update_status_texts(app);
-            msg_error(app.hwnd, &msg);
-        }
-        WorkerResult::PiSync { msg } => {
-            app.busy = false;
-            app.last_msg = msg.clone();
-            update_status_texts(app);
-            msg_info(app.hwnd, &msg, "Beacon");
-        }
-        WorkerResult::Info { msg } => {
-            app.busy = false;
-            if !msg.is_empty() {
-                app.last_msg = msg.clone();
-                update_status_texts(app);
-                msg_info(app.hwnd, &msg, "Beacon");
-            }
-        }
-        WorkerResult::Hw { hw } => {
-            app.hw = hw;
-            if IsWindowVisible(app.pages[TAB_OVERVIEW]) != 0 {
-                InvalidateRect(app.pages[TAB_OVERVIEW], std::ptr::null(), 1);
-            }
-        }
-        WorkerResult::Setup { msg, err } => {
-            app.busy = false;
-            app.setup_mode = false;
-            close_progress_dialog(app);
-            app.last_msg = if err { format!("Setup failed: {}", msg.lines().next().unwrap_or("")) } else { msg.clone() };
-            update_status_texts(app);
-            refresh_library(app);
-            refresh_releases(app);
-            refresh_search_info(app);
-            if IsWindowVisible(app.pages[TAB_OVERVIEW]) != 0 {
-                InvalidateRect(app.pages[TAB_OVERVIEW], std::ptr::null(), 1);
-            }
-            if err {
-                msg_error(app.hwnd, &msg);
-            } else if !msg.is_empty() {
-                msg_info(app.hwnd, &msg, "Beacon");
-            }
-        }
-        WorkerResult::SearxCheck { latest, up_to_date } => {
-            app.busy = false;
-            update_status_texts(app);
-            if up_to_date {
-                let cur = searxng::installed_version(&app.layout).map(|v| v.short()).unwrap_or_default();
-                app.last_msg = format!("SearXNG is up to date ({cur})");
-                update_status_texts(app);
-                msg_info(app.hwnd, &format!("SearXNG is up to date (commit {cur})."), "Beacon");
-            } else {
-                let cur = searxng::installed_version(&app.layout)
-                    .map(|v| format!("installed {} ", v.short()))
-                    .unwrap_or_else(|| "not installed".to_string());
-                if msg_confirm(
-                    app.hwnd,
-                    &format!(
+            WorkerResult::SearxCheck { latest, up_to_date } => {
+                self.busy = false;
+                self.update_status_cached();
+                if up_to_date {
+                    let cur = searxng::installed_version(&self.layout)
+                        .map(|v| v.short())
+                        .unwrap_or_default();
+                    self.last_msg = format!("SearXNG is up to date ({cur})");
+                    self.update_status_cached();
+                    self.info(&format!("SearXNG is up to date (commit {cur})."), "Beacon");
+                } else {
+                    let cur = searxng::installed_version(&self.layout)
+                        .map(|v| format!("installed {} ", v.short()))
+                        .unwrap_or_else(|| "not installed".to_string());
+                    let text = format!(
                         "A newer SearXNG commit is available: {} ({}) [{}].\n\nDownload and install it now? Your settings.yml and models are kept.",
                         latest.short(),
                         latest.date.get(..10).unwrap_or(&latest.date),
                         cur
-                    ),
-                    "SearXNG update",
-                ) {
-                    start_searxng_install(app, Some(latest));
+                    );
+                    self.confirm("SearXNG update", &text, PendingAction::SearxInstall(latest));
                 }
             }
         }
     }
-}
 
-// ---------------------------------------------------------------- service actions
-
-unsafe fn stop_service(app: &mut App, name: &str, port: u16, expect: &[&str]) {
-    if app.busy {
-        return;
-    }
-    let st = if port == BASALT_PORT { basalt_status() } else { searxng_status() };
-    if !st.running {
-        app.last_msg = format!("{name} is not running");
-        update_status_texts(app);
-        return;
-    }
-    if !st.internal {
-        let pid = st.pid.unwrap_or_default();
-        let who = if st.image.is_empty() { String::new() } else { format!(" ({})", st.image) };
-        msg_error(
-            app.hwnd,
-            &format!(
-                "{name} (PID {pid}{who}) was started outside Beacon.\nBeacon only stops processes it started itself — stop it from wherever you launched it."
-            ),
-        );
-        return;
-    }
-    if let Some(pid) = st.pid {
-        app.busy = true;
-        let name = name.to_string();
-        // Kill the tree from the process Beacon actually spawned (basalt.exe),
-        // not just the python.exe child that owns the port.
-        let kill_pid = spawned_ancestor(pid).unwrap_or(pid);
-        let expect: Vec<String> = expect.iter().map(|s| s.to_string()).collect();
-        let mut expect_owned: Vec<String> = Vec::new();
-        if kill_pid != pid {
-            let img = process_image(kill_pid);
-            if !img.is_empty() {
-                expect_owned.push(img);
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            match cmd {
+                TrayCmd::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCmd::BasaltUi => win32::open_url(&format!("http://127.0.0.1:{BASALT_PORT}")),
+                TrayCmd::SearxUi => win32::open_url(&format!("http://127.0.0.1:{SEARXNG_PORT}")),
+                TrayCmd::ToggleAutostart => {
+                    let on = !autostart_enabled();
+                    match set_autostart(on) {
+                        Ok(()) => {
+                            self.last_msg = if on {
+                                "Autostart enabled".into()
+                            } else {
+                                "Autostart disabled".into()
+                            };
+                        }
+                        Err(e) => self.last_msg = format!("Autostart change failed: {e}"),
+                    }
+                    self.autostart_on = autostart_enabled();
+                    self.update_status_cached();
+                }
+                TrayCmd::ToggleMinimize => {
+                    self.settings.start_minimized = !self.settings.start_minimized;
+                    let _ = save_app_settings(&self.layout, &self.settings);
+                }
+                TrayCmd::Exit => {
+                    self.exiting = true;
+                    self.cleanup();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
-        spawn_worker(app.hwnd, move || {
-            let expect_list: Vec<String> = if expect_owned.is_empty() { expect.clone() } else { expect_owned.clone() };
-            let expect_slice: Vec<&str> = expect_list.iter().map(|s| s.as_str()).collect();
-            match stop_process_tree(kill_pid, &expect_slice) {
-                Ok(()) => WorkerResult::ServiceStopped { name },
-                Err(e) => WorkerResult::ServiceError { name, msg: e },
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() || self.progress_open() {
+            return;
+        }
+        let mut new_tab: Option<usize> = None;
+        ctx.input_mut(|i| {
+            let ctrl_shift = egui::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            };
+            if i.consume_key(ctrl_shift, egui::Key::Tab) {
+                new_tab = Some((self.tab + TAB_COUNT - 1) % TAB_COUNT);
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab) {
+                new_tab = Some((self.tab + 1) % TAB_COUNT);
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num1) {
+                new_tab = Some(0);
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num2) {
+                new_tab = Some(1);
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num3) {
+                new_tab = Some(2);
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num4) {
+                new_tab = Some(3);
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num5) {
+                new_tab = Some(4);
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num6) {
+                new_tab = Some(5);
             }
         });
-        update_status_texts(app);
+        if let Some(t) = new_tab {
+            self.select_tab(t);
+        }
     }
-}
 
-unsafe fn start_searxng_worker(app: &mut App) {
-    if app.busy {
-        return;
+    fn select_tab(&mut self, idx: usize) {
+        if idx >= TAB_COUNT {
+            return;
+        }
+        self.tab = idx;
+        match idx {
+            TAB_LAUNCH => self.refresh_model_list(),
+            TAB_SEARCH => self.refresh_search_info(),
+            TAB_LOGS => {
+                self.log_cache.clear();
+                self.log_follow = true;
+                self.tick_log();
+                self.next_log = Instant::now() + Duration::from_secs(1);
+            }
+            TAB_OVERVIEW => self.refresh_setup_hint(),
+            _ => {}
+        }
     }
-    app.busy = true;
-    let layout = app.layout.clone();
-    spawn_worker(app.hwnd, move || {
-        match start_searxng(&layout) {
+
+    // ------------------------------------------------------------ editor / presets
+
+    fn refresh_model_list(&mut self) {
+        let old_sel = self.ed_model.and_then(|i| self.model_list.get(i).cloned());
+        self.model_list = installed_models(&self.layout)
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        if let Some(name) = old_sel {
+            self.ed_model = self.model_list.iter().position(|m| m == &name);
+        } else if self.model_list.is_empty() {
+            self.ed_model = None;
+        }
+    }
+
+    fn fill_editor_from_preset(&mut self, p: &Preset) {
+        self.ed_context = p.max_context.map(|v| v.to_string()).unwrap_or_default();
+        self.ed_temp = p.temperature.map(fmt_f).unwrap_or_default();
+        self.ed_topp = p.top_p.map(fmt_f).unwrap_or_default();
+        self.ed_topk = p.top_k.map(|v| v.to_string()).unwrap_or_default();
+        self.ed_maxrun = p.max_running.map(|v| v.to_string()).unwrap_or_default();
+        self.ed_ramres = p.ram_reserve_mib.map(|v| v.to_string()).unwrap_or_default();
+        self.ed_vramres = p.vram_reserve_mib.map(|v| v.to_string()).unwrap_or_default();
+        self.ed_resbudget = p.resident_budget_gib.map(fmt_f).unwrap_or_default();
+
+        self.model_list = installed_models(&self.layout)
+            .iter()
+            .map(|m| {
+                m.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        if let Some(pin) = &p.model {
+            self.ed_model = self.model_list.iter().position(|m| m == pin);
+        } else {
+            self.ed_model = if self.model_list.is_empty() { None } else { Some(0) };
+        }
+        self.ed_kv = match &p.kv {
+            Some(k) => self.kv_formats.iter().position(|x| x == k).unwrap_or(0),
+            None => 0,
+        };
+        self.ed_reason = match &p.reasoning_effort {
+            Some(e) => REASONS.iter().position(|x| x == e).unwrap_or(0),
+            None => 0,
+        };
+        self.ed_fitmax = p.fit_max_tokens.unwrap_or(false);
+    }
+
+    fn preset_from_editor(&self) -> Preset {
+        let parse_i = |s: &str| -> Option<i64> { s.trim().parse().ok() };
+        let parse_f = |s: &str| -> Option<f64> { s.trim().parse().ok() };
+        let mut p = Preset {
+            name: String::new(),
+            model: self
+                .ed_model
+                .and_then(|i| self.model_list.get(i).cloned())
+                .filter(|s| !s.is_empty()),
+            max_context: parse_i(&self.ed_context),
+            kv: self
+                .kv_formats
+                .get(self.ed_kv)
+                .cloned()
+                .filter(|s| !s.is_empty()),
+            fit_max_tokens: Some(self.ed_fitmax),
+            max_running: parse_i(&self.ed_maxrun),
+            temperature: parse_f(&self.ed_temp),
+            top_p: parse_f(&self.ed_topp),
+            top_k: parse_i(&self.ed_topk),
+            reasoning_effort: if self.ed_reason > 0 {
+                REASONS.get(self.ed_reason).map(|s| s.to_string())
+            } else {
+                None
+            },
+            ram_reserve_mib: parse_i(&self.ed_ramres),
+            vram_reserve_mib: parse_i(&self.ed_vramres),
+            resident_budget_gib: parse_f(&self.ed_resbudget),
+        };
+        if let Some(i) = self.sel_preset {
+            if let Some(cur) = self.presets.get(i) {
+                p.name = cur.name.clone();
+            }
+        }
+        p
+    }
+
+    fn select_preset(&mut self, idx: usize) {
+        if idx >= self.presets.len() {
+            return;
+        }
+        self.sel_preset = Some(idx);
+        let p = self.presets[idx].clone();
+        self.fill_editor_from_preset(&p);
+    }
+
+    fn select_preset_name(&mut self, name: &str) {
+        if let Some(i) = self.presets.iter().position(|p| p.name == name) {
+            self.select_preset(i);
+        }
+    }
+
+    fn save_current_preset(&mut self) {
+        let idx = match self.sel_preset {
+            Some(i) => i,
+            None => {
+                self.warn("Select a preset first (or use 'Save as…').");
+                return;
+            }
+        };
+        if idx >= self.presets.len() {
+            return;
+        }
+        let mut p = self.preset_from_editor();
+        p.name = self.presets[idx].name.clone();
+        self.presets[idx] = p;
+        match save_presets(&self.layout, &self.presets) {
+            Ok(()) => self.last_msg = format!("Preset '{}' saved", self.presets[idx].name),
+            Err(e) => self.last_msg = format!("Save failed: {e}"),
+        }
+    }
+
+    // ------------------------------------------------------------ library / releases / search info
+
+    fn library_filtered(&self) -> Vec<LibraryRow> {
+        self.lib
+            .iter()
+            .filter(|r| !self.lib_only_fit || !r.fit.starts_with("No"))
+            .cloned()
+            .collect()
+    }
+
+    fn library_detail_text(&self) -> String {
+        let rows = self.library_filtered();
+        let row = self.lib_sel.and_then(|i| rows.get(i).cloned());
+        match &row {
+            None => "Select a pack for details.".to_string(),
+            Some(r) => {
+                let mut t = format!("{} — {}", r.fit, r.fit_detail);
+                let mut extra: Vec<String> = Vec::new();
+                if let Some(p) = &r.installed_path {
+                    extra.push(format!("Installed at: {}", p.display()));
+                }
+                if !r.suggested_kv.is_empty() {
+                    extra.push(format!(
+                        "Suggested KV: {} @ {} context.",
+                        r.suggested_kv,
+                        fmt_num(r.suggested_context as i64)
+                    ));
+                }
+                if !extra.is_empty() {
+                    t.push(' ');
+                    t.push_str(&extra.join(" "));
+                }
+                if !r.notes.is_empty() {
+                    t.push('\n');
+                    t.push_str(&r.notes);
+                }
+                if r.downloadable {
+                    t.push_str(&format!("\nDownload source: huggingface.co/{}", r.repo));
+                }
+                t
+            }
+        }
+    }
+
+    fn refresh_library(&mut self) {
+        if self.lib_filtering {
+            return;
+        }
+        self.lib_filtering = true;
+        let layout = self.layout.clone();
+        let hw = self.hw.clone();
+        self.spawn_worker(move || {
+            let lib = build_library(&layout, &hw);
+            WorkerResult::Library { lib, hw }
+        });
+    }
+
+    fn refresh_releases(&mut self) {
+        let layout = self.layout.clone();
+        self.spawn_worker(move || {
+            let rels = list_releases(&layout);
+            WorkerResult::Releases { rels }
+        });
+    }
+
+    fn refresh_search_info(&mut self) {
+        let installed = searxng::is_installed(&self.layout);
+        let ver = searxng::installed_version(&self.layout);
+        let st = searxng_status();
+        self.search_installed = installed;
+        self.search_info = if installed {
+            let v = match &ver {
+                Some(v) => format!(
+                    "commit {} ({})",
+                    v.short(),
+                    v.date.get(..10).unwrap_or(&v.date)
+                ),
+                None => "source + runtime installed".to_string(),
+            };
+            format!(
+                "SearXNG: installed — {v}\nStatus: {}  ·  Web UI http://127.0.0.1:{SEARXNG_PORT}",
+                if st.running {
+                    format!("running (PID {})", st.pid.unwrap_or_default())
+                } else {
+                    "stopped".to_string()
+                }
+            )
+        } else {
+            "SearXNG: not installed yet.\nClick 'Install SearXNG' to download it (source + a self-contained Python runtime, ~150 MB, no system Python needed).".to_string()
+        };
+        self.search_body = format!(
+            "SearXNG is the local metasearch server used as the web-search tool by Pi and other agents.\n\n\
+SearXNG lives entirely inside this folder:\n  source:   {app}\n  runtime:  {rt}  (Python {py} embedded, pip deps inside)\n  settings: {st}\n\n\
+Search endpoint (JSON): http://127.0.0.1:{port}/search?format=json\n\
+Web UI:                 http://127.0.0.1:{port}\n\n\
+How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (searxng/searxng) and the Windows embeddable Python runtime, then installs the Python dependencies into the runtime. No system Python is required, so the folder stays portable.\n  • 'Update SearXNG' replaces the source with the newest GitHub commit and refreshes the dependencies. settings.yml is never overwritten.\n  • 'Repair dependencies' re-runs 'pip install -r requirements.txt'.\n  • 'Edit settings.yml' opens the config (port, engines, limiter, secret_key). Restart SearXNG after editing.\n  • 'Check for updates' compares the installed commit with the latest commit on GitHub.",
+            app = self.layout.searxng_app().display(),
+            rt = self.layout.searxng_runtime().display(),
+            st = self.layout.searxng_settings().display(),
+            py = searxng::PYTHON_EMBED_VERSION,
+            port = SEARXNG_PORT,
+        );
+    }
+
+    fn refresh_setup_hint(&mut self) {
+        self.setup_hint = setup_hint(&self.layout);
+    }
+
+    // ------------------------------------------------------------ action execution
+
+    fn execute_action(&mut self, action: PendingAction, input: Option<String>) {
+        match action {
+            PendingAction::DeletePreset(idx) => {
+                if idx < self.presets.len() {
+                    let name = self.presets[idx].name.clone();
+                    self.presets.remove(idx);
+                    let _ = save_presets(&self.layout, &self.presets);
+                    if self.presets.is_empty() {
+                        self.sel_preset = None;
+                    } else {
+                        self.select_preset(0);
+                    }
+                    self.last_msg = format!("Preset '{name}' deleted");
+                    self.update_status_cached();
+                }
+            }
+            PendingAction::SavePresetAs => {
+                if let Some(raw) = input {
+                    let name = raw.trim().to_string();
+                    if !name.is_empty() {
+                        let mut p = self.preset_from_editor();
+                        p.name = name.clone();
+                        if !self.presets.iter().any(|x| x.name == name) {
+                            self.presets.push(p);
+                        }
+                        match save_presets(&self.layout, &self.presets) {
+                            Ok(()) => {
+                                self.select_preset_name(&name);
+                                self.last_msg = format!("Preset '{name}' saved");
+                            }
+                            Err(e) => self.last_msg = format!("Save failed: {e}"),
+                        }
+                        self.update_status_cached();
+                    }
+                }
+            }
+            PendingAction::StartModelDownload { url, part, final_path, total, file } => {
+                match downloads::start(&url, part, total) {
+                    Ok(dl) => {
+                        self.dl = Some(dl);
+                        self.dl_dest = Some(final_path);
+                        self.dl_kind = DlKind::Model;
+                        self.busy = true;
+                        self.progress_title = format!("Downloading {file}");
+                        self.next_dl = Instant::now();
+                    }
+                    Err(e) => {
+                        self.last_msg = e.clone();
+                        self.update_status_cached();
+                        self.error(&e);
+                    }
+                }
+            }
+            PendingAction::InstallDownload(dest) => {
+                let msg = self.install_download_file(&dest);
+                self.handle_worker_result(WorkerResult::Info { msg });
+            }
+            PendingAction::KeepDownload(dest) => {
+                let name = dest
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let msg = format!(
+                    "Saved {name} in the downloads folder. Use 'Install selected download' to move it into models later."
+                );
+                self.handle_worker_result(WorkerResult::Info { msg });
+            }
+            PendingAction::InstallSelectedDownload(src) => {
+                let dest_dir = self.layout.models_dir();
+                let _ = std::fs::create_dir_all(&dest_dir);
+                let dest = dest_dir.join(src.file_name().unwrap_or_default());
+                let result: std::io::Result<()> = std::fs::rename(&src, &dest).or_else(|_| {
+                    std::fs::copy(&src, &dest)?;
+                    std::fs::remove_file(&src)?;
+                    Ok(())
+                });
+                match result {
+                    Ok(()) => {
+                        log_line(
+                            &self.layout,
+                            &format!("Installed download to models: {}", dest.display()),
+                        );
+                        self.last_msg = format!(
+                            "Installed {}",
+                            dest.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        self.update_status_cached();
+                        self.refresh_library();
+                    }
+                    Err(e) => {
+                        self.last_msg = format!("Install failed: {e}");
+                        self.update_status_cached();
+                        self.error(&format!("Failed to move the download: {e}"));
+                    }
+                }
+            }
+            PendingAction::DeleteModel(path) => match std::fs::remove_file(long_path(&path)) {
+                Ok(()) => {
+                    log_line(&self.layout, &format!("Deleted model {}", path.display()));
+                    self.last_msg = format!(
+                        "Deleted {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                    self.update_status_cached();
+                    self.lib_sel = None;
+                    self.refresh_library();
+                }
+                Err(e) => {
+                    self.last_msg = format!("Delete failed: {e}");
+                    self.update_status_cached();
+                    self.error(&format!("Could not delete {}: {e}", path.display()));
+                }
+            },
+            PendingAction::ActivateRelease(dir, tag) => match switch_current(&self.layout, &dir) {
+                Ok(()) => {
+                    log_line(&self.layout, &format!("Switched active release to {tag}"));
+                    self.last_msg = format!("Active release: {tag}");
+                    self.update_status_cached();
+                    self.refresh_releases();
+                }
+                Err(e) => {
+                    self.last_msg = e.clone();
+                    self.update_status_cached();
+                    self.error(&e);
+                }
+            },
+            PendingAction::CleanupReleases => {
+                let keep = active_release(&self.layout).map(|r| r.dir);
+                let keep_dir = keep.unwrap_or_else(|| self.layout.releases_dir());
+                let layout = self.layout.clone();
+                self.busy = true;
+                self.last_msg = "Cleaning up old releases…".into();
+                self.spawn_worker(move || WorkerResult::CleanupReport {
+                    report: cleanup_old_releases(&layout, &keep_dir),
+                });
+            }
+            PendingAction::ImportModels { files, total } => {
+                self.busy = true;
+                self.last_msg = "Importing models…".into();
+                self.refresh_setup_hint();
+                self.setup_mode = true;
+                if let Ok(mut g) = SETUP_STAGE.lock() {
+                    g.clear();
+                }
+                self.progress_title = "Importing models".into();
+                let layout = self.layout.clone();
+                self.spawn_worker(move || {
+                    let stage = |s: &str| {
+                        if let Ok(mut g) = SETUP_STAGE.lock() {
+                            *g = s.to_string();
+                        }
+                    };
+                    let dest_dir = layout.models_dir();
+                    let _ = std::fs::create_dir_all(&dest_dir);
+                    let mut copied = 0usize;
+                    let mut copied_bytes = 0u64;
+                    let n = files.len();
+                    for (i, src) in files.iter().enumerate() {
+                        let name = src
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let dest = dest_dir.join(&name);
+                        match copy_file_with_progress(src, &dest, &|frac, done, total| {
+                            stage(&format!(
+                                "Copying {} ({}/{}) — {} / {} ({:.0}%)",
+                                name,
+                                i + 1,
+                                n,
+                                fmt_bytes(done),
+                                fmt_bytes(total),
+                                frac * 100.0
+                            ));
+                        }) {
+                            Ok(sz) => {
+                                copied += 1;
+                                copied_bytes += sz;
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&dest);
+                                return WorkerResult::Setup {
+                                    msg: format!("Import failed while copying {}: {e}", src.display()),
+                                    err: true,
+                                };
+                            }
+                        }
+                    }
+                    WorkerResult::Setup {
+                        msg: format!(
+                            "Imported {copied} model(s) ({}) into the models folder.",
+                            fmt_bytes(copied_bytes)
+                        ),
+                        err: false,
+                    }
+                });
+                let _ = total;
+            }
+            PendingAction::InstallUpdate(rel) => {
+                self.start_update_download(rel);
+            }
+            PendingAction::SearxInstall(v) => {
+                self.start_searxng_install(Some(v));
+            }
+            PendingAction::LaunchBasalt(cfg) => {
+                self.start_basalt_with_pi(cfg);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ service actions
+
+    fn stop_service(&mut self, name: &str, port: u16, expect: &[&str]) {
+        if self.busy {
+            return;
+        }
+        let st = if port == BASALT_PORT {
+            basalt_status()
+        } else {
+            searxng_status()
+        };
+        if !st.running {
+            self.last_msg = format!("{name} is not running");
+            self.update_status_cached();
+            return;
+        }
+        if !st.internal {
+            let pid = st.pid.unwrap_or_default();
+            let who = if st.image.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", st.image)
+            };
+            self.error(&format!(
+                "{name} (PID {pid}{who}) was started outside Beacon.\nBeacon only stops processes it started itself — stop it from wherever you launched it."
+            ));
+            return;
+        }
+        if let Some(pid) = st.pid {
+            self.busy = true;
+            let name = name.to_string();
+            let kill_pid = spawned_ancestor(pid).unwrap_or(pid);
+            let expect: Vec<String> = expect.iter().map(|s| s.to_string()).collect();
+            let mut expect_owned: Vec<String> = Vec::new();
+            if kill_pid != pid {
+                let img = process_image(kill_pid);
+                if !img.is_empty() {
+                    expect_owned.push(img);
+                }
+            }
+            self.spawn_worker(move || {
+                let expect_list: Vec<String> = if expect_owned.is_empty() {
+                    expect.clone()
+                } else {
+                    expect_owned.clone()
+                };
+                let expect_slice: Vec<&str> = expect_list.iter().map(|s| s.as_str()).collect();
+                match stop_process_tree(kill_pid, &expect_slice) {
+                    Ok(()) => WorkerResult::ServiceStopped { name },
+                    Err(e) => WorkerResult::ServiceError { name, msg: e },
+                }
+            });
+            self.update_status_cached();
+        }
+    }
+
+    fn start_searxng_worker(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let layout = self.layout.clone();
+        self.spawn_worker(move || match start_searxng(&layout) {
             Ok(pid) => {
                 if wait_for_port(SEARXNG_PORT, Duration::from_secs(30), None) {
-                    WorkerResult::ServiceStarted { name: "SearXNG".into() }
+                    WorkerResult::ServiceStarted {
+                        name: "SearXNG".into(),
+                    }
                 } else {
                     WorkerResult::ServiceError {
                         name: "SearXNG".into(),
-                        msg: format!("SearXNG (PID {pid}) did not open port {SEARXNG_PORT} within 30 s. Check the SearXNG log on the Logs tab."),
+                        msg: format!(
+                            "SearXNG (PID {pid}) did not open port {SEARXNG_PORT} within 30 s. Check the SearXNG log on the Logs tab."
+                        ),
                     }
                 }
             }
-            Err(e) => WorkerResult::ServiceError { name: "SearXNG".into(), msg: e },
-        }
-    });
-    update_status_texts(app);
-}
-
-unsafe fn start_basalt_worker(app: &mut App, config_path: PathBuf) {
-    if app.busy {
-        return;
+            Err(e) => WorkerResult::ServiceError {
+                name: "SearXNG".into(),
+                msg: e,
+            },
+        });
+        self.update_status_cached();
     }
-    app.busy = true;
-    let layout = app.layout.clone();
-    spawn_worker(app.hwnd, move || {
-        match start_basalt(&layout, &config_path) {
+
+    fn start_basalt_worker(&mut self, config_path: PathBuf) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let layout = self.layout.clone();
+        self.spawn_worker(move || match start_basalt(&layout, &config_path) {
             Ok(pid) => {
                 if wait_for_port(BASALT_PORT, Duration::from_secs(60), None) {
-                    WorkerResult::ServiceStarted { name: "Basalt".into() }
+                    WorkerResult::ServiceStarted {
+                        name: "Basalt".into(),
+                    }
                 } else {
                     WorkerResult::ServiceError {
                         name: "Basalt".into(),
-                        msg: format!("Basalt (PID {pid}) did not open port {BASALT_PORT} within 60 s. Check the Basalt log on the Logs tab."),
+                        msg: format!(
+                            "Basalt (PID {pid}) did not open port {BASALT_PORT} within 60 s. Check the Basalt log on the Logs tab."
+                        ),
                     }
                 }
             }
-            Err(e) => WorkerResult::ServiceError { name: "Basalt".into(), msg: e },
+            Err(e) => WorkerResult::ServiceError {
+                name: "Basalt".into(),
+                msg: e,
+            },
+        });
+        self.update_status_cached();
+    }
+
+    fn start_basalt_with_pi(&mut self, config_path: PathBuf) {
+        if self.busy {
+            return;
         }
-    });
-    update_status_texts(app);
+        let pi_sync = self.settings.pi_sync;
+        let layout = self.layout.clone();
+        self.busy = true;
+        self.spawn_worker(move || match start_basalt(&layout, &config_path) {
+            Ok(pid) => {
+                if !wait_for_port(BASALT_PORT, Duration::from_secs(90), None) {
+                    return WorkerResult::ServiceError {
+                        name: "Basalt".into(),
+                        msg: format!(
+                            "Basalt (PID {pid}) did not open port {BASALT_PORT} within 90 s. Check the Basalt log on the Logs tab."
+                        ),
+                    };
+                }
+                if pi_sync {
+                    if let Some((model_id, ctx)) = pi_served_model(Duration::from_secs(10)) {
+                        let msg = sync_pi_config(&model_id, &model_id, ctx, None, true);
+                        return WorkerResult::PiSync {
+                            msg: format!("Basalt started. {msg}"),
+                        };
+                    }
+                    return WorkerResult::PiSync {
+                        msg: "Basalt started. Pi sync: could not query /v1/models.".into(),
+                    };
+                }
+                WorkerResult::ServiceStarted {
+                    name: "Basalt".into(),
+                }
+            }
+            Err(e) => WorkerResult::ServiceError {
+                name: "Basalt".into(),
+                msg: e,
+            },
+        });
+        self.update_status_cached();
+    }
+
+    fn do_launch(&mut self, preset: Preset) {
+        if self.busy {
+            return;
+        }
+        let model = match resolve_preset_model(&self.layout, &preset) {
+            Some(m) => m,
+            None => {
+                let msg = format!(
+                    "No installed Basalt model matches preset '{}' (model: {:?}).\nDownload one on the Models tab or install a release.",
+                    preset.name, preset.model
+                );
+                self.error(&msg);
+                return;
+            }
+        };
+        let engine_dir = active_release(&self.layout).map(|r| r.dir);
+        let families = load_families(engine_dir.as_deref());
+        let kv_map = parse_kv_map(engine_dir.as_deref(), &families);
+        let (config, warnings) =
+            build_launch_config(&self.layout, &preset, &model, &families, &kv_map, false);
+        self.warnings = warnings.join("\n");
+        let config_path = match write_launch_config(&self.layout, &config) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error(&format!("Failed to write launch config: {e}"));
+                return;
+            }
+        };
+        log_line(
+            &self.layout,
+            &format!("Launch preset '{}' with model {}", preset.name, model.display()),
+        );
+        if !self.warnings.is_empty() {
+            self.dialog = Some(Dialog::Info {
+                title: "Beacon".into(),
+                text: self.warnings.clone(),
+                kind: MsgKind::Warn,
+                on_ok: Some(PendingAction::LaunchBasalt(config_path)),
+            });
+        } else {
+            self.start_basalt_with_pi(config_path);
+        }
+    }
+
+    fn start_searxng_install(&mut self, ver: Option<SearxVersion>) {
+        if self.busy {
+            return;
+        }
+        if searxng_status().running {
+            self.error("SearXNG is running. Stop it before installing or updating.");
+            return;
+        }
+        self.busy = true;
+        self.last_msg = "Setting up SearXNG…".into();
+        self.setup_mode = true;
+        if let Ok(mut g) = SETUP_STAGE.lock() {
+            g.clear();
+        }
+        self.progress_title = "SearXNG setup".into();
+        self.update_status_cached();
+        let layout = self.layout.clone();
+        self.spawn_worker(move || {
+            let stage = |s: &str| {
+                if let Ok(mut g) = SETUP_STAGE.lock() {
+                    *g = s.to_string();
+                }
+            };
+            let res = (|| -> Result<String, String> {
+                let v = match ver {
+                    Some(v) => v,
+                    None => {
+                        stage("Checking the latest SearXNG version on GitHub …");
+                        searxng::fetch_latest_commit()?
+                    }
+                };
+                searxng::install_or_update(&layout, &v, &stage)
+            })();
+            match res {
+                Ok(msg) => WorkerResult::Setup { msg, err: false },
+                Err(e) => WorkerResult::Setup { msg: e, err: true },
+            }
+        });
+    }
+
+    fn check_searxng_updates(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.last_msg = "Checking GitHub for the latest SearXNG commit…".into();
+        self.update_status_cached();
+        let layout = self.layout.clone();
+        self.spawn_worker(move || match searxng::fetch_latest_commit() {
+            Ok(latest) => {
+                let up_to_date = searxng::installed_version(&layout)
+                    .map(|v| v.commit == latest.commit)
+                    .unwrap_or(false);
+                WorkerResult::SearxCheck { latest, up_to_date }
+            }
+            Err(e) => WorkerResult::UpdateError { msg: e },
+        });
+    }
+
+    fn repair_searxng_deps(&mut self) {
+        if self.busy {
+            return;
+        }
+        if !self.layout.searxng_app().join("requirements.txt").is_file() {
+            self.info(
+                "SearXNG source is not installed yet. Click 'Install SearXNG' first.",
+                "Beacon",
+            );
+            return;
+        }
+        if searxng_status().running {
+            self.error("SearXNG is running. Stop it before changing its dependencies.");
+            return;
+        }
+        self.busy = true;
+        self.last_msg = "Repairing SearXNG dependencies…".into();
+        self.setup_mode = true;
+        if let Ok(mut g) = SETUP_STAGE.lock() {
+            g.clear();
+        }
+        self.progress_title = "SearXNG dependencies".into();
+        self.update_status_cached();
+        let layout = self.layout.clone();
+        self.spawn_worker(move || {
+            let stage = |s: &str| {
+                if let Ok(mut g) = SETUP_STAGE.lock() {
+                    *g = s.to_string();
+                }
+            };
+            match searxng::repair_dependencies(&layout, &stage) {
+                Ok(msg) => WorkerResult::Setup { msg, err: false },
+                Err(e) => WorkerResult::Setup { msg: e, err: true },
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ models actions
+
+    fn download_selected(&mut self) {
+        if self.busy || self.dl.is_some() {
+            return;
+        }
+        let idx = match self.lib_sel {
+            Some(i) => i,
+            None => {
+                self.warn("Select a model pack first.");
+                return;
+            }
+        };
+        let rows = self.library_filtered();
+        let row = match rows.get(idx) {
+            Some(r) => r.clone(),
+            None => return,
+        };
+        if !row.downloadable || row.repo.is_empty() || row.file.is_empty() {
+            self.warn("This pack cannot be downloaded (no Hugging Face repository listed).");
+            return;
+        }
+        if row.installed {
+            self.info("This model is already installed.", "Beacon");
+            return;
+        }
+        let downloads = self.layout.downloads_dir();
+        let _ = std::fs::create_dir_all(&downloads);
+        let final_path = downloads.join(&row.file);
+        let part = downloads.join(format!("{}.part", row.file));
+        if final_path.is_file() {
+            let msg = format!("Already downloaded:\n{}", final_path.display());
+            self.info(&msg, "Beacon");
+            return;
+        }
+        let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let total = row.size_gib.map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64);
+        let url = hf_resolve_url(&row.repo, &row.file);
+        let file = row.file.clone();
+        if have > 0 {
+            let total_s = total.map(fmt_bytes).unwrap_or_else(|| "?".to_string());
+            let text = format!(
+                "A partial download exists ({} of {}). Resume?",
+                fmt_bytes(have),
+                total_s
+            );
+            self.confirm(
+                "Beacon",
+                &text,
+                PendingAction::StartModelDownload {
+                    url,
+                    part,
+                    final_path,
+                    total,
+                    file,
+                },
+            );
+        } else {
+            self.execute_action(
+                PendingAction::StartModelDownload {
+                    url,
+                    part,
+                    final_path,
+                    total,
+                    file,
+                },
+                None,
+            );
+        }
+    }
+
+    fn install_selected_download(&mut self) {
+        let downloads = self.layout.downloads_dir();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&downloads) {
+            candidates = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().map(|x| x == "basalt").unwrap_or(false))
+                .collect();
+        }
+        candidates.sort();
+        if candidates.is_empty() {
+            self.info(
+                "No completed .basalt downloads in the downloads folder.",
+                "Beacon",
+            );
+            return;
+        }
+        let src = candidates[0].clone();
+        let dest_dir = self.layout.models_dir();
+        let _ = std::fs::create_dir_all(&dest_dir);
+        let dest = dest_dir.join(src.file_name().unwrap());
+        if dest.exists() {
+            let msg = format!("A model with that name already exists:\n{}", dest.display());
+            self.error(&msg);
+            return;
+        }
+        let text = format!("Move {} into the models folder?", src.display());
+        self.confirm(
+            "Beacon",
+            &text,
+            PendingAction::InstallSelectedDownload(src),
+        );
+    }
+
+    fn install_download_file(&mut self, src: &Path) -> String {
+        let dest_dir = self.layout.models_dir();
+        let _ = std::fs::create_dir_all(&dest_dir);
+        let dest = dest_dir.join(src.file_name().unwrap_or_default());
+        if dest.exists() {
+            return format!("A model with that name already exists: {}", dest.display());
+        }
+        let result: std::io::Result<()> = std::fs::rename(src, &dest).or_else(|_| {
+            std::fs::copy(src, &dest)?;
+            std::fs::remove_file(src)?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                log_line(
+                    &self.layout,
+                    &format!("Installed download to models: {}", dest.display()),
+                );
+                format!(
+                    "Installed {}",
+                    dest.file_name().unwrap_or_default().to_string_lossy()
+                )
+            }
+            Err(e) => format!("Install failed: {e}"),
+        }
+    }
+
+    fn delete_selected_model(&mut self) {
+        let rows = self.library_filtered();
+        let row = match self.lib_sel.and_then(|i| rows.get(i).cloned()) {
+            Some(r) => r,
+            None => {
+                self.warn("Select an installed model in the list first.");
+                return;
+            }
+        };
+        let path = match &row.installed_path {
+            Some(p) if row.installed => p.clone(),
+            _ => {
+                self.warn("The selected row is not an installed model file. Installed models show 'yes' in the Installed column.");
+                return;
+            }
+        };
+        if basalt_status().running {
+            self.error("Basalt is running. Stop it before deleting a model file.");
+            return;
+        }
+        let size = std::fs::metadata(&path)
+            .map(|m| fmt_bytes(m.len()))
+            .unwrap_or_default();
+        let text = format!(
+            "Delete {} ({size})?\n\nThis permanently removes the model file from the models folder.\n{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            path.display()
+        );
+        self.confirm("Delete model", &text, PendingAction::DeleteModel(path));
+    }
+
+    fn import_models_from_folder(&mut self) {
+        if self.busy {
+            return;
+        }
+        let folder = match win32::pick_folder(
+            self.hwnd as HWND,
+            "Choose a folder containing .basalt model files",
+        ) {
+            Some(f) => PathBuf::from(f),
+            None => return,
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&folder) {
+            files = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().map(|e| e == "basalt").unwrap_or(false))
+                .collect();
+        }
+        files.sort();
+        let dest_dir = self.layout.models_dir();
+        let _ = std::fs::create_dir_all(&dest_dir);
+        let to_copy: Vec<PathBuf> = files
+            .into_iter()
+            .filter(|p| !dest_dir.join(p.file_name().unwrap_or_default()).exists())
+            .collect();
+        if to_copy.is_empty() {
+            self.info(
+                "No new .basalt files to import from that folder (they are already installed or the folder has none).",
+                "Import models",
+            );
+            return;
+        }
+        let total: u64 = to_copy
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
+        let text = format!(
+            "Copy {} model file(s) ({}) into the models folder?\n\nFrom: {}\nTo:   {}",
+            to_copy.len(),
+            fmt_bytes(total),
+            folder.display(),
+            dest_dir.display()
+        );
+        self.confirm(
+            "Import models",
+            &text,
+            PendingAction::ImportModels {
+                files: to_copy,
+                total,
+            },
+        );
+    }
+
+    // ------------------------------------------------------------ engine actions
+
+    fn clean_up_releases(&mut self) {
+        if self.busy {
+            return;
+        }
+        let keep = active_release(&self.layout).map(|r| r.dir);
+        let prompt = match &keep {
+            Some(d) => format!(
+                "Remove older release folders now?\n\nKeeping the active release:\n{}\n\nOnly provably safe folders are removed; anything doubtful is kept and reported with a reason.",
+                d.display()
+            ),
+            None => "No release is currently active.\n\nRemove older release folders now?\n\nOnly provably safe folders are removed; anything doubtful is kept and reported with a reason.".to_string(),
+        };
+        self.confirm(
+            "Clean up old releases?",
+            &prompt,
+            PendingAction::CleanupReleases,
+        );
+    }
+
+    fn activate_selected_release(&mut self) {
+        let idx = match self.rel_sel {
+            Some(i) => i,
+            None => {
+                self.warn("Select a release first.");
+                return;
+            }
+        };
+        let rel = match self.releases.get(idx) {
+            Some(r) => r.clone(),
+            None => return,
+        };
+        if !rel.complete() {
+            self.error(&format!("{} is incomplete; refusing to activate.", rel.tag));
+            return;
+        }
+        if basalt_status().running {
+            self.error("Basalt is running. Stop it before switching versions.");
+            return;
+        }
+        let text = format!("Switch the active release to {}?", rel.tag);
+        self.confirm(
+            "Beacon",
+            &text,
+            PendingAction::ActivateRelease(rel.dir.clone(), rel.tag.clone()),
+        );
+    }
+
+    fn check_for_updates(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.last_msg = "Checking GitHub for updates…".into();
+        self.update_status_cached();
+        let current_tag = active_release(&self.layout).map(|r| r.tag).unwrap_or_default();
+        self.spawn_worker(move || match fetch_latest_release() {
+            Ok(rel) => {
+                let up_to_date = parse_version(&rel.tag)
+                    .zip(parse_version(&current_tag))
+                    .map(|(l, c)| l <= c)
+                    .unwrap_or(false);
+                WorkerResult::UpdateFound { rel, up_to_date }
+            }
+            Err(e) => WorkerResult::UpdateError { msg: e },
+        });
+    }
+
+    fn prompt_install_update(&mut self) {
+        let rel = match self.pending_update.clone() {
+            Some(r) => r,
+            None => return,
+        };
+        let asset = match rel.windows_asset() {
+            Some(a) => a.clone(),
+            None => {
+                self.warn("The latest GitHub release has no Windows zip asset.");
+                return;
+            }
+        };
+        let sha = asset.sha256();
+        if sha.is_empty() {
+            let text = format!(
+                "{} is available, but GitHub publishes no SHA-256 digest for it.\nInstall without integrity verification?",
+                rel.tag
+            );
+            self.confirm("Beacon", &text, PendingAction::InstallUpdate(rel));
+        } else {
+            let text = format!("{} is available. Download and install it now?", rel.tag);
+            self.confirm("Beacon", &text, PendingAction::InstallUpdate(rel));
+        }
+    }
+
+    fn start_update_download(&mut self, rel: UpstreamRelease) {
+        let asset = match rel.windows_asset() {
+            Some(a) => a.clone(),
+            None => {
+                self.busy = false;
+                self.warn("The latest GitHub release has no Windows zip asset.");
+                return;
+            }
+        };
+        let sha = asset.sha256();
+        let downloads = self.layout.downloads_dir();
+        let _ = std::fs::create_dir_all(&downloads);
+        let zip_path = downloads.join(format!("beacon-{}-windows.zip", rel.tag));
+        let part = downloads.join(format!("beacon-{}-windows.zip.part", rel.tag));
+        self.busy = true;
+        match downloads::start(&asset.url, part.clone(), Some(asset.size)) {
+            Ok(dl) => {
+                self.dl = Some(dl.clone());
+                self.dl_dest = Some(zip_path.clone());
+                self.dl_kind = DlKind::Update;
+                self.progress_title = format!("Downloading {} …", rel.tag);
+                self.next_dl = Instant::now();
+                let layout = self.layout.clone();
+                let rel_tag = rel.tag.clone();
+                let zip_final = zip_path.clone();
+                let part_final = part.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let state = dl.wait();
+                    if state == DlState::Done {
+                        let _ = std::fs::rename(&part_final, &zip_final);
+                        let res = match install_release_zip(
+                            &layout,
+                            &zip_final,
+                            &rel_tag,
+                            &sha,
+                            !sha.is_empty(),
+                        ) {
+                            Ok(release) => {
+                                let _ = std::fs::remove_file(&zip_final);
+                                WorkerResult::Info {
+                                    msg: format!(
+                                        "Installed {}. Old releases can be cleaned up on the Versions tab.",
+                                        release.tag
+                                    ),
+                                }
+                            }
+                            Err(e) => WorkerResult::UpdateError { msg: e },
+                        };
+                        let _ = tx.send(res);
+                        ctx.request_repaint();
+                    }
+                });
+                self.update_status_cached();
+            }
+            Err(e) => {
+                self.busy = false;
+                self.last_msg = e.clone();
+                self.update_status_cached();
+                self.error(&e);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ UI: helpers
+
+    fn button(&mut self, ui: &mut egui::Ui, key: &str, text: &str, primary: bool, enabled: bool) -> bool {
+        self.button_tip(ui, key, text, primary, enabled, None)
+    }
+
+    fn button_tip(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        text: &str,
+        primary: bool,
+        enabled: bool,
+        tip: Option<&str>,
+    ) -> bool {
+        let font = f_body(12.5);
+        let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), TEXT);
+        let w = (galley.size().x + 24.0).max(56.0);
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), sense);
+        let hovered = enabled && resp.hovered();
+        let down = enabled && resp.is_pointer_button_down_on();
+        let fill = if !enabled {
+            PANEL
+        } else if primary {
+            if down {
+                ACCENT_PRESSED
+            } else if hovered {
+                ACCENT_HOVER
+            } else {
+                ACCENT
+            }
+        } else if down {
+            BTN_PRESSED
+        } else if hovered {
+            BTN_HOVER
+        } else {
+            BTN_BG
+        };
+        let stroke_col = if !enabled {
+            PANEL
+        } else if primary {
+            ACCENT
+        } else {
+            BTN_BORDER
+        };
+        let text_col = if !enabled {
+            TEXT_DIM
+        } else if primary {
+            ACCENT_TEXT
+        } else {
+            TEXT
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(6), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, stroke_col),
+            StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            f_body(12.5),
+            text_col,
+        );
+        self.record(key, rect);
+        let resp = if let Some(t) = tip {
+            resp.on_hover_text(t)
+        } else {
+            resp
+        };
+        enabled && resp.clicked()
+    }
+
+    // ------------------------------------------------------------ UI: root
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Beacon").font(f_bold(22.0)).color(TEXT));
+                ui.label(
+                    RichText::new("local model launcher")
+                        .font(f_body(10.5))
+                        .color(TEXT_DIM),
+                );
+            });
+        });
+        ui.add_space(18.0);
+        for i in 0..TAB_COUNT {
+            let selected = self.tab == i;
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 36.0), egui::Sense::click());
+            let hovered = resp.hovered();
+            let p = ui.painter();
+            if selected {
+                p.rect_filled(rect, CornerRadius::same(8), ACCENT_SOFT);
+                p.rect_filled(
+                    egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                    CornerRadius::same(2),
+                    ACCENT,
+                );
+            } else if hovered {
+                p.rect_filled(rect, CornerRadius::same(8), HOVER);
+            }
+            let icon_col = if selected { ACCENT } else { TEXT_DIM };
+            let text_col = if selected { TEXT } else { TEXT_DIM };
+            let cx = rect.left() + 22.0;
+            let cy = rect.center().y;
+            match i {
+                0 => {
+                    for (dx, dy) in [(-4.5, -4.5), (4.5, -4.5), (-4.5, 4.5), (4.5, 4.5)] {
+                        let r = egui::Rect::from_center_size(
+                            egui::pos2(cx + dx, cy + dy),
+                            egui::vec2(5.0, 5.0),
+                        );
+                        p.rect_filled(r, CornerRadius::same(1), icon_col);
+                    }
+                }
+                1 => {
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(cx - 4.0, cy - 6.0),
+                            egui::pos2(cx + 6.0, cy),
+                            egui::pos2(cx - 4.0, cy + 6.0),
+                        ],
+                        icon_col,
+                        Stroke::NONE,
+                    ));
+                }
+                2 => {
+                    for dy in [-5.0, 0.0, 5.0] {
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(cx - 6.0, cy + dy - 1.5),
+                            egui::vec2(12.0, 3.0),
+                        );
+                        p.rect_filled(r, CornerRadius::same(1), icon_col);
+                    }
+                }
+                3 => {
+                    p.circle_stroke(egui::pos2(cx, cy), 5.5, Stroke::new(1.6, icon_col));
+                    p.circle_filled(egui::pos2(cx, cy), 2.0, icon_col);
+                }
+                4 => {
+                    p.circle_stroke(egui::pos2(cx - 1.5, cy - 1.5), 4.8, Stroke::new(1.6, icon_col));
+                    p.line_segment(
+                        [egui::pos2(cx + 2.2, cy + 2.2), egui::pos2(cx + 6.5, cy + 6.5)],
+                        Stroke::new(1.8, icon_col),
+                    );
+                }
+                _ => {
+                    for (len, dy) in [(11.0, -4.5), (8.0, 0.0), (12.0, 4.5)] {
+                        p.line_segment(
+                            [
+                                egui::pos2(cx - 6.0, cy + dy),
+                                egui::pos2(cx - 6.0 + len, cy + dy),
+                            ],
+                            Stroke::new(1.6, icon_col),
+                        );
+                    }
+                }
+            }
+            ui.painter().text(
+                egui::pos2(rect.left() + 42.0, cy),
+                Align2::LEFT_CENTER,
+                TAB_NAMES[i],
+                f_body(if selected { 13.5 } else { 13.0 }),
+                text_col,
+            );
+            self.record(&format!("nav_{i}"), rect);
+            if resp.clicked() {
+                self.select_tab(i);
+            }
+        }
+        ui.add_space(18.0);
+        let p = ui.painter();
+        let rect = ui.available_rect_before_wrap();
+        let _ = (p, rect);
+        ui.label(
+            RichText::new(format!("v{}", APP_VERSION))
+                .font(f_body(10.5))
+                .color(TEXT_DIM),
+        );
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let left = format!(
+            "{}   |   {}",
+            fmt_service_status(&self.bs, "Basalt"),
+            fmt_service_status(&self.ss, "SearXNG")
+        );
+        let busy = if self.busy { "  ·  working…" } else { "" };
+        let right = format!("{}{}", self.last_msg, busy);
+        ui.horizontal_centered(|ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new(left).font(f_body(11.0)).color(TEXT_DIM));
+            ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new(right).font(f_body(11.0)).color(TEXT_DIM));
+            });
+        });
+    }
+
+    fn page_header(&self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(TAB_NAMES[self.tab]).font(f_bold(20.0)).color(TEXT));
+        ui.add_space(1.0);
+        ui.label(
+            RichText::new(TAB_SUBS[self.tab])
+                .font(f_body(11.5))
+                .color(TEXT_DIM),
+        );
+        ui.add_space(12.0);
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui) {
+        match self.tab {
+            TAB_OVERVIEW => self.tab_overview(ui),
+            TAB_LAUNCH => self.tab_launch(ui),
+            TAB_MODELS => self.tab_models(ui),
+            TAB_VERSIONS => self.tab_engine(ui),
+            TAB_SEARCH => self.tab_search(ui),
+            TAB_LOGS => self.tab_logs(ui),
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ tab: Overview
+
+    fn service_card(&mut self, ui: &mut egui::Ui, is_basalt: bool) {
+        let st = if is_basalt { self.bs.clone() } else { self.ss.clone() };
+        let title = if is_basalt {
+            "Basalt — inference engine"
+        } else {
+            "SearXNG — metasearch"
+        };
+        let sub = if is_basalt {
+            format!(
+                "Active release: {}  ·  {}  ·  API http://127.0.0.1:{}",
+                active_release(&self.layout)
+                    .map(|r| r.tag)
+                    .unwrap_or_else(|| "—".into()),
+                fmt_num(installed_models(&self.layout).len() as i64),
+                BASALT_PORT
+            )
+        } else if searxng::is_installed(&self.layout) {
+            format!(
+                "Web UI http://127.0.0.1:{}  ·  used by Pi web_search",
+                SEARXNG_PORT
+            )
+        } else {
+            "Not installed yet — open the Search tab to install it".to_string()
+        };
+        let (dot_color, status_text) = if st.running && st.internal {
+            (
+                GREEN,
+                format!(
+                    "Running — PID {}",
+                    st.pid.map(|p| p.to_string()).unwrap_or_default()
+                ),
+            )
+        } else if st.running {
+            (
+                YELLOW,
+                format!(
+                    "Running outside Beacon — PID {} (not managed)",
+                    st.pid.map(|p| p.to_string()).unwrap_or_default()
+                ),
+            )
+        } else {
+            (TEXT_DIM, "Stopped".to_string())
+        };
+        let prefix = if is_basalt { "ov_basalt" } else { "ov_searx" };
+        let mut clicked: Option<&'static str> = None;
+        card_sized_ui(ui, 168.0, |ui| {
+            ui.label(RichText::new(title).font(f_bold(14.0)).color(TEXT));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let (r, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(r.center(), 5.0, dot_color);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&status_text).font(f_body(12.0)).color(TEXT),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(sub).font(f_body(10.5)).color(TEXT_DIM),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if self.button(
+                    ui,
+                    &format!("{prefix}_start"),
+                    "Start",
+                    false,
+                    !st.running,
+                ) {
+                    clicked = Some("start");
+                }
+                if self.button(
+                    ui,
+                    &format!("{prefix}_stop"),
+                    "Stop",
+                    false,
+                    st.running && st.internal,
+                ) {
+                    clicked = Some("stop");
+                }
+                if self.button(ui, &format!("{prefix}_ui"), "Open UI", false, true) {
+                    clicked = Some("ui");
+                }
+                if self.button(ui, &format!("{prefix}_logs"), "Logs", false, true) {
+                    clicked = Some("logs");
+                }
+            });
+        });
+        if let Some(c) = clicked {
+            if is_basalt {
+                match c {
+                    "start" => {
+                        let p = self
+                            .presets
+                            .get(self.ov_preset)
+                            .cloned()
+                            .or_else(|| self.presets.first().cloned());
+                        match p {
+                            Some(p) => self.do_launch(p),
+                            None => self.warn("No presets defined. Create one on the Launch tab."),
+                        }
+                    }
+                    "stop" => self.stop_service("Basalt", BASALT_PORT, &["basalt.exe", "python.exe"]),
+                    "ui" => win32::open_url(&format!("http://127.0.0.1:{BASALT_PORT}")),
+                    "logs" => {
+                        if let Some(dir) = self.layout.basalt_log().parent() {
+                            win32::open_folder(dir);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match c {
+                    "start" => self.start_searxng_worker(),
+                    "stop" => self.stop_service("SearXNG", SEARXNG_PORT, &["python.exe", "pythonw.exe"]),
+                    "ui" => win32::open_url(&format!("http://127.0.0.1:{SEARXNG_PORT}")),
+                    "logs" => {
+                        if let Some(dir) = self.layout.searxng_log().parent() {
+                            win32::open_folder(dir);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn tab_overview(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.page_header(ui);
+                if let Some(hint) = self.setup_hint.clone() {
+                    card_ui(ui, |ui| {
+                        ui.label(
+                            RichText::new("Welcome to Beacon")
+                                .font(f_bold(14.0))
+                                .color(YELLOW),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(hint).font(f_body(12.0)).color(TEXT),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.add_space(10.0);
+                }
+                ui.columns(2, |cols| {
+                    self.service_card(&mut cols[0], true);
+                    self.service_card(&mut cols[1], false);
+                });
+                ui.add_space(10.0);
+                card_ui(ui, |ui| {
+                    let hw_text = if self.hw.probed {
+                        format!(
+                            "GPU: {}   ·   VRAM {} free of {}   ·   RAM {} free of {}   ·   Disk {} free",
+                            if self.hw.gpu_name.is_empty() {
+                                "no NVIDIA GPU detected".to_string()
+                            } else {
+                                self.hw.gpu_name.clone()
+                            },
+                            fmt_gib(self.hw.vram_free_gib),
+                            fmt_gib(self.hw.vram_total_gib),
+                            fmt_gib(self.hw.ram_free_gib),
+                            fmt_gib(self.hw.ram_total_gib),
+                            fmt_gib(self.hw.disk_free_gib),
+                        )
+                    } else {
+                        "Probing hardware…".to_string()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(hw_text).font(f_body(12.0)).color(TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(10.0);
+                card_ui(ui, |ui| {
+                    ui.label(RichText::new("Quick launch").font(f_bold(14.0)).color(TEXT));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Preset:").font(f_body(12.0)).color(TEXT_DIM),
+                        );
+                        let names: Vec<String> =
+                            self.presets.iter().map(|p| p.name.clone()).collect();
+                        if self.ov_preset >= names.len() {
+                            self.ov_preset = 0;
+                        }
+                        let cur_text = names
+                            .get(self.ov_preset)
+                            .cloned()
+                            .unwrap_or_else(|| "(no presets)".to_string());
+                        let mut sel = self.ov_preset;
+                        egui::ComboBox::from_id_salt("ov_preset")
+                            .selected_text(RichText::new(cur_text).color(TEXT))
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for (i, name) in names.iter().enumerate() {
+                                    let r = ui.selectable_label(sel == i, name);
+                                    self.record(&format!("ov_preset_opt_{i}"), r.rect);
+                                    if r.clicked() {
+                                        sel = i;
+                                    }
+                                }
+                            });
+                        if sel != self.ov_preset && sel < names.len() {
+                            self.ov_preset = sel;
+                        }
+                        if self.button(ui, "overview_launch", "Launch Basalt", true, true) {
+                            let p = self
+                                .presets
+                                .get(self.ov_preset)
+                                .cloned()
+                                .or_else(|| self.presets.first().cloned());
+                            match p {
+                                Some(p) => self.do_launch(p),
+                                None => self.warn(
+                                    "No presets defined. Create one on the Launch tab.",
+                                ),
+                            }
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                card_ui(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut on = self.autostart_on;
+                        let r = ui.checkbox(&mut on, "Launch Beacon at Windows startup");
+                        self.record("ov_autostart", r.rect);
+                        if r.changed() {
+                            match set_autostart(on) {
+                                Ok(()) => {
+                                    self.last_msg = if on {
+                                        "Autostart enabled".into()
+                                    } else {
+                                        "Autostart disabled".into()
+                                    }
+                                }
+                                Err(e) => self.last_msg = format!("Autostart change failed: {e}"),
+                            }
+                            self.autostart_on = autostart_enabled();
+                            self.update_status_cached();
+                        }
+                        ui.add_space(8.0);
+                        let mut min = self.settings.start_minimized;
+                        let r2 = ui.checkbox(&mut min, "Start minimized to tray");
+                        self.record("ov_minimize", r2.rect);
+                        if r2.changed() {
+                            self.settings.start_minimized = min;
+                            let _ = save_app_settings(&self.layout, &self.settings);
+                            self.last_msg = if min {
+                                "Start minimized enabled".into()
+                            } else {
+                                "Start minimized disabled".into()
+                            };
+                            self.update_status_cached();
+                        }
+                        ui.add_space(8.0);
+                        if self.button(ui, "ov_data", "Open data folder", false, true) {
+                            win32::open_folder(&self.layout.app_root);
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Data folder: {}", self.layout.app_root.display()))
+                                .font(f_body(10.5))
+                                .color(TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+    }
+
+    // ------------------------------------------------------------ tab: Launch
+
+    fn tab_launch(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.page_header(ui);
+                let total_w = ui.available_width();
+                let left_w = 230.0f32;
+                let right_w = (total_w - left_w - 12.0).max(320.0);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                            ui.set_width(left_w);
+                            card_ui(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Presets").font(f_bold(13.5)).color(TEXT),
+                                );
+                                ui.add_space(4.0);
+                                let list_h = 236.0;
+                                let mut select_req: Option<usize> = None;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("preset_list")
+                                    .max_height(list_h)
+                                    .min_scrolled_height(list_h)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.set_min_height(list_h);
+                                        if self.presets.is_empty() {
+                                            ui.label(
+                                                RichText::new("No presets yet")
+                                                    .font(f_body(12.0))
+                                                    .color(TEXT_DIM),
+                                            );
+                                        }
+                                        let count = self.presets.len();
+                                        for i in 0..count {
+                                            let name = self.presets[i].name.clone();
+                                            let selected = self.sel_preset == Some(i);
+                                            if self.preset_row(ui, i, &name, selected) {
+                                                select_req = Some(i);
+                                            }
+                                        }
+                                    });
+                                if let Some(i) = select_req {
+                                    self.select_preset(i);
+                                }
+                                ui.add_space(6.0);
+                                let btn_w = ui.available_width();
+                                if self.button_fw(
+                                    ui,
+                                    "launch_save",
+                                    "Save preset",
+                                    false,
+                                    true,
+                                    btn_w,
+                                ) {
+                                    self.save_current_preset();
+                                }
+                                if self.button_fw(
+                                    ui,
+                                    "launch_saveas",
+                                    "Save as…",
+                                    false,
+                                    true,
+                                    btn_w,
+                                ) {
+                                    self.input(
+                                        "Save preset as",
+                                        "Preset name:",
+                                        PendingAction::SavePresetAs,
+                                    );
+                                }
+                                if self.button_fw(
+                                    ui,
+                                    "launch_delete",
+                                    "Delete preset",
+                                    false,
+                                    true,
+                                    btn_w,
+                                ) {
+                                    if let Some(idx) = self.sel_preset {
+                                        if idx < self.presets.len() {
+                                            let name = self.presets[idx].name.clone();
+                                            let text =
+                                                format!("Delete preset '{name}'?");
+                                            self.confirm(
+                                                "Beacon",
+                                                &text,
+                                                PendingAction::DeletePreset(idx),
+                                            );
+                                        }
+                                    }
+                                }
+                                if self.button_fw(
+                                    ui,
+                                    "launch_from_cfg",
+                                    "Launch from config file…",
+                                    false,
+                                    true,
+                                    btn_w,
+                                ) {
+                                    let filter = "Basalt configs\0*.json\0All files\0*.*\0";
+                                    if let Some(path) = win32::open_file_dialog(
+                                        self.hwnd as HWND,
+                                        "Choose a Basalt config file",
+                                        filter,
+                                    ) {
+                                        let p = PathBuf::from(&path);
+                                        match launch_existing_config(&self.layout, &p) {
+                                            Ok(cfg) => self.start_basalt_worker(cfg),
+                                            Err(e) => {
+                                                self.last_msg = e.clone();
+                                                self.update_status_cached();
+                                                self.error(&e);
+                                            }
+                                        }
+                                    }
+                                }
+                                ui.add_space(2.0);
+                                let mut pi = self.settings.pi_sync;
+                                let r = ui.checkbox(&mut pi, "Update Pi config on launch");
+                                self.record("launch_pi_sync", r.rect);
+                                if r.changed() {
+                                    self.settings.pi_sync = pi;
+                                    let _ = save_app_settings(&self.layout, &self.settings);
+                                }
+                            });
+                    });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                            ui.set_width(right_w);
+                            card_ui(ui, |ui| {
+                                let full = ui.available_width();
+                                // Model
+                                ui.label(
+                                    RichText::new("Model").font(f_body(11.0)).color(TEXT_DIM),
+                                );
+                                let model_text = self
+                                    .ed_model
+                                    .and_then(|i| self.model_list.get(i).cloned())
+                                    .unwrap_or_default();
+                                let mut sel_model = self.ed_model;
+                                egui::ComboBox::from_id_salt("launch_model")
+                                    .selected_text(RichText::new(model_text).color(TEXT))
+                                    .width(full)
+                                    .show_ui(ui, |ui| {
+                                        for (i, m) in self.model_list.iter().enumerate() {
+                                            if ui
+                                                .selectable_label(sel_model == Some(i), m)
+                                                .clicked()
+                                            {
+                                                sel_model = Some(i);
+                                            }
+                                        }
+                                    });
+                                if sel_model != self.ed_model {
+                                    self.ed_model = sel_model;
+                                }
+                                ui.add_space(4.0);
+                                ui.columns(2, |cols| {
+                                    field_label(&mut cols[0], "Max context (tokens)");
+                                    cols[0].add(
+                                        egui::TextEdit::singleline(&mut self.ed_context)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    field_label(&mut cols[1], "KV cache format");
+                                    let kv_text = self
+                                        .kv_formats
+                                        .get(self.ed_kv)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mut sel_kv = self.ed_kv;
+                                    let r = egui::ComboBox::from_id_salt("launch_kv")
+                                        .selected_text(RichText::new(kv_text).color(TEXT))
+                                        .width(cols[1].available_width())
+                                        .show_ui(&mut cols[1], |ui| {
+                                            for (i, k) in self.kv_formats.iter().enumerate() {
+                                                if ui
+                                                    .selectable_label(sel_kv == i, k)
+                                                    .clicked()
+                                                {
+                                                    sel_kv = i;
+                                                }
+                                            }
+                                        })
+                                        .response;
+                                    let kv_info: Vec<(&str, &str)> = kv_info();
+                                    let tip = kv_info
+                                        .iter()
+                                        .map(|(k, d)| format!("{k}: {d}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    r.on_hover_text(tip);
+                                    if sel_kv != self.ed_kv {
+                                        self.ed_kv = sel_kv;
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.columns(3, |cols| {
+                                    field_label(&mut cols[0], "Temperature");
+                                    cols[0].add(
+                                        egui::TextEdit::singleline(&mut self.ed_temp)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    field_label(&mut cols[1], "Top-p");
+                                    cols[1].add(
+                                        egui::TextEdit::singleline(&mut self.ed_topp)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    field_label(&mut cols[2], "Top-k");
+                                    cols[2].add(
+                                        egui::TextEdit::singleline(&mut self.ed_topk)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.columns(2, |cols| {
+                                    field_label(&mut cols[0], "Reasoning effort");
+                                    let mut sel_reason = self.ed_reason;
+                                    egui::ComboBox::from_id_salt("launch_reason")
+                                        .selected_text(
+                                            RichText::new(REASONS[sel_reason]).color(TEXT),
+                                        )
+                                        .width(cols[0].available_width())
+                                        .show_ui(&mut cols[0], |ui| {
+                                            for (i, r) in REASONS.iter().enumerate() {
+                                                if ui
+                                                    .selectable_label(sel_reason == i, *r)
+                                                    .clicked()
+                                                {
+                                                    sel_reason = i;
+                                                }
+                                            }
+                                        });
+                                    if sel_reason != self.ed_reason {
+                                        self.ed_reason = sel_reason;
+                                    }
+                                    field_label(&mut cols[1], "Max running (images)");
+                                    cols[1].add(
+                                        egui::TextEdit::singleline(&mut self.ed_maxrun)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.columns(3, |cols| {
+                                    field_label(&mut cols[0], "RAM reserve (MiB)");
+                                    cols[0].add(
+                                        egui::TextEdit::singleline(&mut self.ed_ramres)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    field_label(&mut cols[1], "VRAM reserve (MiB)");
+                                    cols[1].add(
+                                        egui::TextEdit::singleline(&mut self.ed_vramres)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    field_label(&mut cols[2], "Resident budget (GiB)");
+                                    cols[2].add(
+                                        egui::TextEdit::singleline(&mut self.ed_resbudget)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                let r = ui.checkbox(
+                                    &mut self.ed_fitmax,
+                                    "Fit max tokens to hardware",
+                                );
+                                self.record("launch_fitmax", r.rect);
+                                r.on_hover_text("Let Basalt pick the largest context that fits this GPU/RAM.");
+                                ui.add_space(4.0);
+                                field_label(ui, "Warnings / notes");
+                                let warn_text = if self.warnings.is_empty() {
+                                    "(none)".to_string()
+                                } else {
+                                    self.warnings.clone()
+                                };
+                                egui::Frame::NONE
+                                    .fill(INPUT_BG)
+                                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width((full - 12.0).max(50.0));
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("warn_box")
+                                            .max_height(70.0)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&warn_text)
+                                                            .font(f_body(11.5))
+                                                            .color(if self.warnings.is_empty() {
+                                                                TEXT_DIM
+                                                            } else {
+                                                                TEXT
+                                                            }),
+                                                    )
+                                                    .selectable(true)
+                                                    .wrap(),
+                                                );
+                                            });
+                                    });
+                                ui.add_space(8.0);
+                                ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                                    if self.button(
+                                        ui,
+                                        "launch_go",
+                                        "Launch Basalt",
+                                        true,
+                                        true,
+                                    ) {
+                                        let p = self.preset_from_editor();
+                                        self.do_launch(p);
+                                    }
+                                });
+                            });
+                    });
+                });
+            });
+    }
+
+    fn preset_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        idx: usize,
+        name: &str,
+        selected: bool,
+    ) -> bool {
+        let w = ui.available_width();
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
+        if selected {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), ACCENT_SOFT);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+                CornerRadius::same(2),
+                ACCENT,
+            );
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), HOVER);
+        }
+        ui.painter().text(
+            egui::pos2(rect.left() + 12.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            f_body(12.5),
+            if selected { TEXT } else { TEXT },
+        );
+        self.record(&format!("preset_row_{idx}"), rect);
+        resp.clicked()
+    }
+
+    fn button_fw(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        text: &str,
+        primary: bool,
+        enabled: bool,
+        width: f32,
+    ) -> bool {
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(width, 30.0), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+        let hovered = enabled && resp.hovered();
+        let down = enabled && resp.is_pointer_button_down_on();
+        let fill = if !enabled {
+            PANEL
+        } else if primary {
+            if down {
+                ACCENT_PRESSED
+            } else if hovered {
+                ACCENT_HOVER
+            } else {
+                ACCENT
+            }
+        } else if down {
+            BTN_PRESSED
+        } else if hovered {
+            BTN_HOVER
+        } else {
+            BTN_BG
+        };
+        let stroke_col = if !enabled { PANEL } else if primary { ACCENT } else { BTN_BORDER };
+        let text_col = if !enabled { TEXT_DIM } else if primary { ACCENT_TEXT } else { TEXT };
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(6), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, stroke_col),
+            StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            f_body(12.5),
+            text_col,
+        );
+        self.record(key, rect);
+        enabled && resp.clicked()
+    }
+
+    // ------------------------------------------------------------ tab: Models
+
+    fn tab_models(&mut self, ui: &mut egui::Ui) {
+        self.page_header(ui);
+        let rows = self.library_filtered();
+        let installed = self.lib.iter().filter(|r| r.installed).count();
+        let can_dl = self
+            .lib_sel
+            .and_then(|i| rows.get(i))
+            .map(|r| r.downloadable)
+            .unwrap_or(false);
+
+        card_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                let r = ui.checkbox(&mut self.lib_only_fit, "Only likely fits");
+                self.record("models_onlyfit", r.rect);
+                let rr = r.on_hover_text("Show only packs whose estimate says they likely fit this PC.");
+                if rr.changed() {
+                    self.lib_sel = None;
+                }
+                if self.button(ui, "models_refresh", "Refresh", false, true) {
+                    self.refresh_library();
+                }
+                if self.button(ui, "models_download", "Download selected", true, can_dl) {
+                    self.download_selected();
+                }
+                if self.button(
+                    ui,
+                    "models_install",
+                    "Install selected download",
+                    false,
+                    true,
+                ) {
+                    self.install_selected_download();
+                }
+                ui.label(
+                    RichText::new(format!("{} packs · {} installed", self.lib.len(), installed))
+                        .font(f_body(11.5))
+                        .color(TEXT),
+                );
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if self.button(ui, "models_delete", "Delete selected model", false, true) {
+                    self.delete_selected_model();
+                }
+                if self.button(ui, "models_import", "Import from folder…", false, true) {
+                    self.import_models_from_folder();
+                }
+                if self.button(ui, "models_open", "Open models folder", false, true) {
+                    let _ = std::fs::create_dir_all(self.layout.models_dir());
+                    win32::open_folder(&self.layout.models_dir());
+                }
+                if self.button(
+                    ui,
+                    "models_open_dl",
+                    "Open downloads folder",
+                    false,
+                    true,
+                ) {
+                    let _ = std::fs::create_dir_all(self.layout.downloads_dir());
+                    win32::open_folder(&self.layout.downloads_dir());
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let detail_h = 96.0f32;
+        let table_h = (ui.available_height() - detail_h - 10.0).max(120.0);
+        let inner_h = (table_h - 28.0).max(60.0);
+        card_sized_ui(ui, table_h, |ui| {
+            let table = TableBuilder::new(ui)
+                .id_salt("lib_table")
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .cell_layout(UiLayout::left_to_right(Align::Center))
+                .min_scrolled_height(inner_h)
+                .max_scroll_height(inner_h)
+                .column(Column::initial(230.0).at_least(120.0).clip(true))
+                .column(Column::initial(120.0).at_least(70.0).clip(true))
+                .column(Column::exact(62.0))
+                .column(Column::exact(62.0))
+                .column(Column::initial(140.0).at_least(70.0).clip(true))
+                .column(Column::remainder().at_least(100.0).clip(true));
+            table
+                .header(22.0, |mut header| {
+                    for title in ["Model", "Family", "Installed", "Size", "KV options", "Fit estimate"] {
+                        header.col(|ui| {
+                            ui.label(
+                                RichText::new(title)
+                                    .font(f_bold(11.5))
+                                    .color(TEXT_DIM),
+                            );
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(22.0, rows.len(), |mut row| {
+                        let i = row.index();
+                        row.set_selected(self.lib_sel == Some(i));
+                        let r = &rows[i];
+                        let installed_s = if r.installed { "yes" } else { "—" };
+                        let size_s = r
+                            .size_gib
+                            .map(|v| format!("{v:.1} GiB"))
+                            .unwrap_or_else(|| "—".to_string());
+                        let kv_s = r.kv.join(", ");
+                        let fit_s = format!("{} — {}", r.fit, r.fit_detail);
+                        row.col(|ui| {
+                            cell_text(ui, &r.name, f_body(12.0), TEXT);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &r.family_name, f_body(12.0), TEXT_DIM);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, installed_s, f_body(12.0), TEXT);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &size_s, f_body(12.0), TEXT);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &kv_s, f_body(11.5), TEXT_DIM);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &fit_s, f_body(11.5), TEXT_DIM);
+                        });
+                        let resp = row.response();
+                        self.record(&format!("models_row_{i}"), resp.rect);
+                        if resp.double_clicked() {
+                            self.lib_sel = Some(i);
+                            self.download_selected();
+                        } else if resp.clicked() {
+                            self.lib_sel = Some(i);
+                        }
+                    });
+                });
+        });
+        ui.add_space(10.0);
+        let detail = self.library_detail_text();
+        card_sized_ui(ui, detail_h, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("lib_detail")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&detail).font(f_body(11.5)).color(TEXT),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
+        });
+    }
+
+    // ------------------------------------------------------------ tab: Engine
+
+    fn tab_engine(&mut self, ui: &mut egui::Ui) {
+        self.page_header(ui);
+        let current = active_release(&self.layout);
+        let info_txt = match &current {
+            Some(c) => format!("Active release: {}  ·  {} installed", c.tag, self.releases.len()),
+            None => format!(
+                "No active release (flat root install or none). {} folders found.",
+                self.releases.len()
+            ),
+        };
+        card_ui(ui, |ui| {
+            ui.label(RichText::new(info_txt).font(f_body(12.5)).color(TEXT));
+        });
+        ui.add_space(10.0);
+        let bottom_h = 42.0f32;
+        let table_h = (ui.available_height() - bottom_h).max(120.0);
+        let inner_h = (table_h - 28.0).max(60.0);
+        card_sized_ui(ui, table_h, |ui| {
+            let rels = self.releases.clone();
+            let current_tag = current.as_ref().map(|c| c.tag.clone());
+            let table = TableBuilder::new(ui)
+                .id_salt("rel_table")
+                .striped(true)
+                .resizable(true)
+                .sense(egui::Sense::click())
+                .cell_layout(UiLayout::left_to_right(Align::Center))
+                .min_scrolled_height(inner_h)
+                .max_scroll_height(inner_h)
+                .column(Column::initial(130.0).at_least(70.0).clip(true))
+                .column(Column::initial(110.0).at_least(70.0).clip(true))
+                .column(Column::exact(60.0))
+                .column(Column::remainder().at_least(150.0).clip(true));
+            table
+                .header(22.0, |mut header| {
+                    for title in ["Version", "Status", "Active", "Location"] {
+                        header.col(|ui| {
+                            ui.label(
+                                RichText::new(title)
+                                    .font(f_bold(11.5))
+                                    .color(TEXT_DIM),
+                            );
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(22.0, rels.len(), |mut row| {
+                        let i = row.index();
+                        row.set_selected(self.rel_sel == Some(i));
+                        let rel = &rels[i];
+                        let is_active = current_tag.as_deref() == Some(rel.tag.as_str());
+                        let status = if rel.complete() { "complete" } else { "incomplete" };
+                        let active = if is_active { "●" } else { "" };
+                        let loc = rel.dir.to_string_lossy().into_owned();
+                        row.col(|ui| {
+                            cell_text(ui, &rel.tag, f_body(12.0), TEXT);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, status, f_body(12.0), TEXT_DIM);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, active, f_body(12.0), GREEN);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &loc, f_body(11.5), TEXT_DIM);
+                        });
+                        let resp = row.response();
+                        self.record(&format!("engine_row_{i}"), resp.rect);
+                        if resp.clicked() {
+                            self.rel_sel = Some(i);
+                        }
+                    });
+                });
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if self.button(ui, "engine_activate", "Activate selected", false, true) {
+                self.activate_selected_release();
+            }
+            if self.button(ui, "engine_check", "Check for updates", true, true) {
+                self.check_for_updates();
+            }
+            if self.button(ui, "engine_open", "Open releases folder", false, true) {
+                win32::open_folder(&self.layout.releases_dir());
+            }
+            if self.button(ui, "engine_clean", "Clean up old releases", false, true) {
+                self.clean_up_releases();
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ tab: Search
+
+    fn tab_search(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.page_header(ui);
+                let info = self.search_info.clone();
+                let installed = self.search_installed;
+                card_ui(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(info).font(f_body(12.5)).color(TEXT))
+                            .wrap(),
+                    );
+                    if installed {
+                        let url = format!("http://127.0.0.1:{SEARXNG_PORT}");
+                        let link = ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Web UI: {url}"))
+                                    .font(f_body(12.0))
+                                    .color(ACCENT),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if link.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if link.clicked() {
+                            win32::open_url(&url);
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                card_ui(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if self.button(ui, "search_start", "Start SearXNG", false, true) {
+                            self.start_searxng_worker();
+                        }
+                        if self.button(ui, "search_stop", "Stop SearXNG", false, true) {
+                            self.stop_service(
+                                "SearXNG",
+                                SEARXNG_PORT,
+                                &["python.exe", "pythonw.exe"],
+                            );
+                        }
+                        if self.button(ui, "search_open_ui", "Open web UI", false, true) {
+                            win32::open_url(&format!("http://127.0.0.1:{SEARXNG_PORT}"));
+                        }
+                        if self.button(ui, "search_settings", "Edit settings.yml", false, true) {
+                            if self.layout.searxng_settings().is_file() {
+                                win32::open_folder(&self.layout.searxng_settings());
+                            } else {
+                                self.info(
+                                    "SearXNG settings.yml does not exist yet. Install SearXNG first.",
+                                    "Beacon",
+                                );
+                            }
+                        }
+                        if self.button(ui, "search_folder", "Open folder", false, true) {
+                            let _ = std::fs::create_dir_all(&self.layout.searxng_root);
+                            win32::open_folder(&self.layout.searxng_root);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let install_label = if installed {
+                            "Update SearXNG"
+                        } else {
+                            "Install SearXNG"
+                        };
+                        if self.button(ui, "search_install", install_label, true, true) {
+                            self.start_searxng_install(None);
+                        }
+                        if self.button(ui, "search_check", "Check for updates", false, true) {
+                            self.check_searxng_updates();
+                        }
+                        if self.button(ui, "search_repair", "Repair dependencies", false, true) {
+                            self.repair_searxng_deps();
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                let body = self.search_body.clone();
+                card_ui(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("search_detail")
+                        .max_height(300.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&body)
+                                        .font(f_body(11.5))
+                                        .color(TEXT_DIM),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        });
+                });
+            });
+    }
+
+    // ------------------------------------------------------------ tab: Logs
+
+    fn tab_logs(&mut self, ui: &mut egui::Ui) {
+        self.page_header(ui);
+        card_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Log file:").font(f_body(12.0)).color(TEXT_DIM));
+                let mut sel = self.log_source;
+                let resp = egui::ComboBox::from_id_salt("log_source")
+                    .selected_text(
+                        RichText::new(LOG_SOURCES[self.log_source].0).color(TEXT),
+                    )
+                    .width(230.0)
+                    .show_ui(ui, |ui| {
+                        for (i, (name, _)) in LOG_SOURCES.iter().enumerate() {
+                            let r = ui.selectable_label(sel == i, *name);
+                            self.record(&format!("logs_source_opt_{i}"), r.rect);
+                            if r.clicked() {
+                                sel = i;
+                            }
+                        }
+                    })
+                    .response;
+                self.record("logs_source", resp.rect);
+                if sel != self.log_source {
+                    self.log_source = sel;
+                    self.log_cache.clear();
+                    self.log_follow = true;
+                    self.tick_log();
+                    self.next_log = Instant::now() + Duration::from_secs(1);
+                }
+                if self.button(ui, "logs_open", "Open folder", false, true) {
+                    let path = LOG_SOURCES[self.log_source].1(&self.layout);
+                    if let Some(dir) = path.parent() {
+                        win32::open_folder(dir);
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let h = ui.available_height();
+        let log_text = if self.log_cache.is_empty() {
+            "(no log output yet)".to_string()
+        } else {
+            self.log_cache.clone()
+        };
+        let follow = self.log_follow;
+        let inner_h = (h - 28.0).max(60.0);
+        let mut out_opt: Option<(f32, f32, egui::Rect)> = None;
+        card_sized_ui(ui, h, |ui| {
+            ui.set_min_height(inner_h);
+            let out = egui::ScrollArea::vertical()
+                .id_salt("log_view")
+                .auto_shrink([false, false])
+                .stick_to_bottom(follow)
+                .max_height(inner_h)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&log_text)
+                                .font(f_mono(11.5))
+                                .color(TEXT),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
+            out_opt = Some((
+                out.state.clamped_offset().y,
+                (out.content_size.y - out.inner_rect.height()).max(0.0),
+                out.inner_rect,
+            ));
+        });
+        if let Some((off_y, max_off, rect)) = out_opt {
+            let (scroll_delta, pointer_pos) = ui.ctx().input(|i| (i.smooth_scroll_delta.y, i.pointer.latest_pos()));
+            let scrolled_up = pointer_pos.map(|p| rect.contains(p)).unwrap_or(false) && scroll_delta > 0.5;
+            let at_bottom = max_off <= 0.5 || off_y >= max_off - 4.0;
+            if scrolled_up {
+                self.log_follow = false;
+            } else if at_bottom {
+                self.log_follow = true;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ modals
+
+    fn show_modals(&mut self, ctx: &egui::Context) {
+        if self.progress_open() {
+            self.show_progress_modal(ctx);
+        }
+        if let Some(dlg) = self.dialog.take() {
+            self.show_dialog(ctx, dlg);
+        }
+    }
+
+    fn show_progress_modal(&mut self, ctx: &egui::Context) {
+        let title = self.progress_title.clone();
+        let mut stage = String::new();
+        let mut frac: Option<f32> = None;
+        let mut cancel_enabled = false;
+        if let Some(dl) = &self.dl {
+            let st = dl.state();
+            if st == DlState::Running {
+                stage = downloads::progress_label(dl);
+                let (done, total, _) = dl.progress();
+                if let Some(t) = total {
+                    if t > 0 {
+                        frac = Some(((done as f64 / t as f64) as f32).clamp(0.0, 1.0));
+                    }
+                }
+                cancel_enabled = true;
+            } else if st == DlState::Done && self.dl_kind == DlKind::Update {
+                stage = "Installing update…".into();
+            } else {
+                stage = downloads::progress_label(dl);
+            }
+        } else if self.setup_mode {
+            if let Ok(g) = SETUP_STAGE.lock() {
+                stage = g.clone();
+            }
+        }
+        if stage.is_empty() {
+            stage = "Starting…".into();
+        }
+        let mut cancel_clicked = false;
+        let debug = self.debug_state;
+        let rects = &mut self.debug_rects;
+        let modal_frame = egui::Frame::NONE
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, CARD_BORDER))
+            .corner_radius(12)
+            .inner_margin(Margin::same(18));
+        egui::Modal::new(egui::Id::new("beacon_progress"))
+            .backdrop_color(Color32::from_black_alpha(140))
+            .frame(modal_frame)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(RichText::new(&title).font(f_bold(15.0)).color(TEXT));
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(RichText::new(&stage).font(f_body(12.0)).color(TEXT_DIM))
+                        .wrap(),
+                );
+                ui.add_space(10.0);
+                if let Some(f) = frac {
+                    ui.add(
+                        egui::ProgressBar::new(f)
+                            .desired_width(ui.available_width())
+                            .desired_height(14.0)
+                            .fill(ACCENT)
+                            .show_percentage(),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(18.0).color(ACCENT));
+                        ui.label(
+                            RichText::new("Working…").font(f_body(12.0)).color(TEXT_DIM),
+                        );
+                    });
+                }
+                if cancel_enabled {
+                    ui.add_space(10.0);
+                    ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(92.0, 30.0),
+                            egui::Sense::click(),
+                        );
+                        let hovered = resp.hovered();
+                        let fill = if hovered { BTN_HOVER } else { BTN_BG };
+                        let p = ui.painter();
+                        p.rect_filled(rect, CornerRadius::same(6), fill);
+                        p.rect_stroke(
+                            rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0, BTN_BORDER),
+                            StrokeKind::Inside,
+                        );
+                        p.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Cancel",
+                            f_body(12.5),
+                            TEXT,
+                        );
+                        if debug {
+                            rects.insert(
+                                "progress_cancel".into(),
+                                [rect.min.x, rect.min.y, rect.width(), rect.height()],
+                            );
+                        }
+                        if resp.clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
+                }
+            });
+        if cancel_clicked {
+            if let Some(dl) = &self.dl {
+                dl.cancel();
+            }
+        }
+    }
+
+    fn show_dialog(&mut self, ctx: &egui::Context, mut dlg: Dialog) {
+        let mut outcome: Option<DialogOutcome> = None;
+        // keyboard handling: Consume Enter / Escape in the right precedence.
+        let mut input_ok = false;
+        let mut input_cancel = false;
+        let mut info_ok = false;
+        let confirm_yes = false;
+        let mut confirm_no = false;
+        let is_input = matches!(dlg, Dialog::Input { .. });
+        ctx.input_mut(|i| {
+            if is_input {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                    input_ok = true;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    input_cancel = true;
+                }
+            } else {
+                match &dlg {
+                    Dialog::Info { .. } => {
+                        if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                        {
+                            info_ok = true;
+                        }
+                    }
+                    Dialog::Confirm { .. } => {
+                        // No is the default: Enter/Escape both choose No.
+                        if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                        {
+                            confirm_no = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if input_ok {
+            outcome = Some(DialogOutcome::Ok);
+        } else if input_cancel {
+            outcome = Some(DialogOutcome::Cancel);
+        } else if info_ok {
+            outcome = Some(DialogOutcome::Ok);
+        } else if confirm_no {
+            outcome = Some(DialogOutcome::No);
+        }
+        let _ = confirm_yes;
+
+        let debug = self.debug_state;
+        let rects = &mut self.debug_rects;
+        let focus_pending = std::mem::take(&mut self.input_focus_pending);
+        let modal_frame = egui::Frame::NONE
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, CARD_BORDER))
+            .corner_radius(12)
+            .inner_margin(Margin::same(18));
+        egui::Modal::new(egui::Id::new("beacon_dialog"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame)
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                match &mut dlg {
+                    Dialog::Info {
+                        title,
+                        text,
+                        kind,
+                        on_ok: _,
+                    } => {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(
+                                egui::vec2(14.0, 14.0),
+                                egui::Sense::hover(),
+                            );
+                            let col = match kind {
+                                MsgKind::Info => ACCENT,
+                                MsgKind::Warn => YELLOW,
+                                MsgKind::Error => RED,
+                            };
+                            ui.painter().circle_filled(r.center(), 6.0, col);
+                            ui.label(RichText::new(title.as_str()).font(f_bold(15.0)).color(TEXT));
+                        });
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(text.as_str()).font(f_body(12.5)).color(TEXT),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(12.0);
+                        ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                            let (rect, resp) = modal_button(ui, "OK", true);
+                            if debug {
+                                rects.insert(
+                                    "dialog_ok".into(),
+                                    [rect.min.x, rect.min.y, rect.width(), rect.height()],
+                                );
+                            }
+                            if resp.clicked() {
+                                outcome = Some(DialogOutcome::Ok);
+                            }
+                        });
+                    }
+                    Dialog::Confirm {
+                        title,
+                        text,
+                        on_yes: _,
+                        on_no: _,
+                    } => {
+                        ui.label(RichText::new(title.as_str()).font(f_bold(15.0)).color(TEXT));
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(text.as_str()).font(f_body(12.5)).color(TEXT),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(12.0);
+                        ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                            let (rect_y, resp_y) = modal_button(ui, "Yes", true);
+                            if debug {
+                                rects.insert(
+                                    "dialog_yes".into(),
+                                    [rect_y.min.x, rect_y.min.y, rect_y.width(), rect_y.height()],
+                                );
+                            }
+                            if resp_y.clicked() {
+                                outcome = Some(DialogOutcome::Yes);
+                            }
+                            ui.add_space(6.0);
+                            let (rect_n, resp_n) = modal_button(ui, "No", false);
+                            if debug {
+                                rects.insert(
+                                    "dialog_no".into(),
+                                    [rect_n.min.x, rect_n.min.y, rect_n.width(), rect_n.height()],
+                                );
+                            }
+                            if resp_n.clicked() {
+                                outcome = Some(DialogOutcome::No);
+                            }
+                        });
+                    }
+                    Dialog::Input {
+                        title,
+                        prompt,
+                        value,
+                        on_ok: _,
+                    } => {
+                        ui.label(RichText::new(title.as_str()).font(f_bold(15.0)).color(TEXT));
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(prompt.as_str())
+                                .font(f_body(12.0))
+                                .color(TEXT_DIM),
+                        );
+                        ui.add_space(4.0);
+                        let edit = egui::TextEdit::singleline(value)
+                            .id(egui::Id::new("beacon_dialog_input"))
+                            .desired_width(f32::INFINITY)
+                            .font(f_body(13.0));
+                        let resp = ui.add(edit);
+                        if focus_pending {
+                            resp.request_focus();
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            outcome = Some(DialogOutcome::Ok);
+                        }
+                        ui.add_space(12.0);
+                        ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                            let (rect_ok, resp_ok) = modal_button(ui, "OK", true);
+                            if debug {
+                                rects.insert(
+                                    "dialog_ok".into(),
+                                    [rect_ok.min.x, rect_ok.min.y, rect_ok.width(), rect_ok.height()],
+                                );
+                            }
+                            if resp_ok.clicked() {
+                                outcome = Some(DialogOutcome::Ok);
+                            }
+                            ui.add_space(6.0);
+                            let (rect_c, resp_c) = modal_button(ui, "Cancel", false);
+                            if debug {
+                                rects.insert(
+                                    "dialog_cancel".into(),
+                                    [rect_c.min.x, rect_c.min.y, rect_c.width(), rect_c.height()],
+                                );
+                            }
+                            if resp_c.clicked() {
+                                outcome = Some(DialogOutcome::Cancel);
+                            }
+                        });
+                    }
+                }
+            });
+
+        match (&dlg, outcome) {
+            (
+                Dialog::Info {
+                    on_ok, ..
+                },
+                Some(DialogOutcome::Ok),
+            ) => {
+                if let Some(act) = on_ok.clone() {
+                    self.execute_action(act, None);
+                }
+                // otherwise: closed
+            }
+            (Dialog::Info { .. }, None) => {
+                self.dialog = Some(dlg);
+            }
+            (
+                Dialog::Confirm {
+                    on_yes, ..
+                },
+                Some(DialogOutcome::Yes),
+            ) => {
+                self.execute_action(on_yes.clone(), None);
+            }
+            (Dialog::Confirm { on_no, .. }, Some(DialogOutcome::No)) => {
+                if let Some(act) = on_no.clone() {
+                    self.execute_action(act, None);
+                }
+            }
+            (Dialog::Confirm { .. }, None) => {
+                self.dialog = Some(dlg);
+            }
+            (Dialog::Input { on_ok, value, .. }, Some(DialogOutcome::Ok)) => {
+                let act = on_ok.clone();
+                let val = value.clone();
+                self.execute_action(act, Some(val));
+            }
+            (Dialog::Input { .. }, Some(DialogOutcome::Cancel)) => {}
+            (Dialog::Input { .. }, None) => {
+                self.dialog = Some(dlg);
+            }
+            _ => {}
+        }
+    }
 }
 
-// ---------------------------------------------------------------- launch
+fn modal_button(ui: &mut egui::Ui, text: &str, primary: bool) -> (egui::Rect, egui::Response) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(88.0, 30.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let down = resp.is_pointer_button_down_on();
+    let fill = if primary {
+        if down {
+            ACCENT_PRESSED
+        } else if hovered {
+            ACCENT_HOVER
+        } else {
+            ACCENT
+        }
+    } else if down {
+        BTN_PRESSED
+    } else if hovered {
+        BTN_HOVER
+    } else {
+        BTN_BG
+    };
+    let stroke_col = if primary { ACCENT } else { BTN_BORDER };
+    let text_col = if primary { ACCENT_TEXT } else { TEXT };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), fill);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, stroke_col),
+        StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        f_body(12.5),
+        text_col,
+    );
+    (rect, resp)
+}
+
+fn cell_text(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) {
+    let rect = ui.max_rect();
+    ui.painter().text(
+        egui::pos2(rect.left() + 2.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        font,
+        color,
+    );
+}
+
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).font(f_body(11.0)).color(TEXT_DIM));
+}
+
+fn card_ui<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let w = ui.available_width();
+    egui::Frame::NONE
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(10)
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_min_width((w - 28.0).max(10.0));
+            add(ui)
+        })
+        .inner
+}
+
+fn card_sized_ui<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let w = ui.available_width();
+    egui::Frame::NONE
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .corner_radius(10)
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_min_size(egui::vec2((w - 28.0).max(10.0), (height - 28.0).max(10.0)));
+            ui.set_max_width((w - 28.0).max(10.0));
+            add(ui)
+        })
+        .inner
+}
+
+// ---------------------------------------------------------------- misc helpers
+
+fn fmt_f(v: f64) -> String {
+    if v == v.trunc() {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+fn fmt_service_status(st: &ServiceStatus, name: &str) -> String {
+    let pid = st.pid.unwrap_or_default();
+    if !st.running {
+        format!("{name}: stopped")
+    } else if st.internal {
+        format!("{name}: running (PID {pid})")
+    } else if st.image.is_empty() {
+        format!("{name}: running outside Beacon (PID {pid}) — not managed")
+    } else {
+        format!(
+            "{name}: running outside Beacon — port owned by '{}' (PID {pid})",
+            st.image
+        )
+    }
+}
 
 fn resolve_preset_model(layout: &Layout, preset: &Preset) -> Option<PathBuf> {
     let installed = installed_models(layout);
@@ -1802,7 +3971,11 @@ fn resolve_preset_model(layout: &Layout, preset: &Preset) -> Option<PathBuf> {
         }
         let pin_l = pin.to_lowercase();
         for m in &installed {
-            let name = m.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            let name = m
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
             if name.contains(&pin_l) || pin_l.contains(&name) {
                 return Some(m.clone());
             }
@@ -1810,993 +3983,6 @@ fn resolve_preset_model(layout: &Layout, preset: &Preset) -> Option<PathBuf> {
         return None;
     }
     installed.first().cloned()
-}
-
-unsafe fn do_launch(app: &mut App, preset: Preset) {
-    if app.busy {
-        return;
-    }
-    let model = match resolve_preset_model(&app.layout, &preset) {
-        Some(m) => m,
-        None => {
-            msg_error(
-                app.hwnd,
-                &format!(
-                    "No installed Basalt model matches preset '{}' (model: {:?}).\nDownload one on the Models tab or install a release.",
-                    preset.name, preset.model
-                ),
-            );
-            return;
-        }
-    };
-    let engine_dir = active_release(&app.layout).map(|r| r.dir);
-    let families = load_families(engine_dir.as_deref());
-    let kv_map = parse_kv_map(engine_dir.as_deref(), &families);
-    let (config, warnings) = build_launch_config(&app.layout, &preset, &model, &families, &kv_map, false);
-    app.warnings = warnings.join("\n");
-
-    // show warnings in the launch tab
-    let warn_edit = get_ctrl(app.pages[TAB_LAUNCH], IDC_LAUNCH_WARNINGS);
-    if !warn_edit.is_null() {
-        let t = ws(&app.warnings);
-        SendMessageW(warn_edit, WM_SETTEXT, 0, t.as_ptr() as LPARAM);
-    }
-
-    let config_path = match write_launch_config(&app.layout, &config) {
-        Ok(p) => p,
-        Err(e) => {
-            msg_error(app.hwnd, &format!("Failed to write launch config: {e}"));
-            return;
-        }
-    };
-    log_line(&app.layout, &format!("Launch preset '{}' with model {}", preset.name, model.display()));
-    if !app.warnings.is_empty() {
-        msg_warn(app.hwnd, &app.warnings);
-    }
-    start_basalt_with_pi(app, config_path);
-}
-
-unsafe fn start_basalt_with_pi(app: &mut App, config_path: PathBuf) {
-    if app.busy {
-        return;
-    }
-    let pi_sync = app.settings.pi_sync;
-    let layout = app.layout.clone();
-    app.busy = true;
-    spawn_worker(app.hwnd, move || {
-        match start_basalt(&layout, &config_path) {
-            Ok(pid) => {
-                if !wait_for_port(BASALT_PORT, Duration::from_secs(90), None) {
-                    return WorkerResult::ServiceError {
-                        name: "Basalt".into(),
-                        msg: format!("Basalt (PID {pid}) did not open port {BASALT_PORT} within 90 s. Check the Basalt log on the Logs tab."),
-                    };
-                }
-                if pi_sync {
-                    if let Some((model_id, ctx)) = pi_served_model(Duration::from_secs(10)) {
-                        let msg = sync_pi_config(&model_id, &model_id, ctx, None, true);
-                        return WorkerResult::PiSync { msg: format!("Basalt started. {msg}") };
-                    }
-                    return WorkerResult::PiSync { msg: "Basalt started. Pi sync: could not query /v1/models.".into() };
-                }
-                WorkerResult::ServiceStarted { name: "Basalt".into() }
-            }
-            Err(e) => WorkerResult::ServiceError { name: "Basalt".into(), msg: e },
-        }
-    });
-    update_status_texts(app);
-}
-
-// ---------------------------------------------------------------- presets UI
-
-unsafe fn fill_preset_list(app: &mut App) {
-    let list = get_ctrl(app.pages[TAB_LAUNCH], IDC_LAUNCH_PRESET_LIST);
-    SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    for p in &app.presets {
-        let t = ws(&p.name);
-        SendMessageW(list, LB_ADDSTRING, 0, t.as_ptr() as LPARAM);
-    }
-    let combo = get_ctrl(app.pages[TAB_OVERVIEW], IDC_OV_PRESET_COMBO);
-    if !combo.is_null() {
-        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-        for p in &app.presets {
-            let t = ws(&p.name);
-            SendMessageW(combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
-        }
-        if !app.presets.is_empty() {
-            SendMessageW(combo, CB_SETCURSEL, 0, 0);
-        }
-    }
-}
-
-unsafe fn select_preset(app: &mut App, idx: usize) {
-    if idx >= app.presets.len() {
-        return;
-    }
-    app.sel_preset = Some(idx);
-    let list = get_ctrl(app.pages[TAB_LAUNCH], IDC_LAUNCH_PRESET_LIST);
-    SendMessageW(list, LB_SETCURSEL, idx as usize, 0);
-    let p = app.presets[idx].clone();
-    fill_editor_from_preset(app, &p);
-}
-
-unsafe fn select_preset_name(app: &mut App, name: &str) {
-    if let Some(i) = app.presets.iter().position(|p| p.name == name) {
-        select_preset(app, i);
-    }
-}
-
-unsafe fn fill_editor_from_preset(app: &mut App, p: &Preset) {
-    let page = app.pages[TAB_LAUNCH];
-    let set_edit = |id: u32, text: &str| {
-        let t = ws(text);
-        SendMessageW(get_ctrl(page, id), WM_SETTEXT, 0, t.as_ptr() as LPARAM);
-    };
-    set_edit(IDC_LAUNCH_CONTEXT, &p.max_context.map(|v| v.to_string()).unwrap_or_default());
-    set_edit(IDC_LAUNCH_TEMP, &p.temperature.map(|v| fmt_f(v)).unwrap_or_default());
-    set_edit(IDC_LAUNCH_TOPP, &p.top_p.map(|v| fmt_f(v)).unwrap_or_default());
-    set_edit(IDC_LAUNCH_TOPK, &p.top_k.map(|v| v.to_string()).unwrap_or_default());
-    set_edit(IDC_LAUNCH_MAXRUN, &p.max_running.map(|v| v.to_string()).unwrap_or_default());
-    set_edit(IDC_LAUNCH_RAMRES, &p.ram_reserve_mib.map(|v| v.to_string()).unwrap_or_default());
-    set_edit(IDC_LAUNCH_VRAMRES, &p.vram_reserve_mib.map(|v| v.to_string()).unwrap_or_default());
-    set_edit(IDC_LAUNCH_RESBUDGET, &p.resident_budget_gib.map(|v| fmt_f(v)).unwrap_or_default());
-
-    // model combo
-    let model_combo = get_ctrl(page, IDC_LAUNCH_MODEL_COMBO);
-    SendMessageW(model_combo, CB_RESETCONTENT, 0, 0);
-    for m in installed_models(&app.layout) {
-        let t = ws(&m.file_name().unwrap_or_default().to_string_lossy());
-        SendMessageW(model_combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
-    }
-    if let Some(pin) = &p.model {
-        let t = ws(pin);
-        let idx = SendMessageW(model_combo, CB_FINDSTRINGEXACT, -1isize as usize, t.as_ptr() as LPARAM) as i32;
-        if idx >= 0 {
-            SendMessageW(model_combo, CB_SETCURSEL, idx as usize, 0);
-        }
-    } else if SendMessageW(model_combo, CB_GETCOUNT, 0, 0) > 0 {
-        SendMessageW(model_combo, CB_SETCURSEL, 0, 0);
-    }
-
-    // kv combo
-    let kv_combo = get_ctrl(page, IDC_LAUNCH_KV_COMBO);
-    let kv_formats = all_kv_formats();
-    SendMessageW(kv_combo, CB_RESETCONTENT, 0, 0);
-    for k in &kv_formats {
-        let t = ws(k);
-        SendMessageW(kv_combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
-    }
-    match &p.kv {
-        Some(k) => {
-            let t = ws(k);
-            let idx = SendMessageW(kv_combo, CB_FINDSTRINGEXACT, -1isize as usize, t.as_ptr() as LPARAM) as i32;
-            SendMessageW(kv_combo, CB_SETCURSEL, if idx >= 0 { idx as usize } else { 0 }, 0);
-        }
-        None => {
-            if SendMessageW(kv_combo, CB_GETCOUNT, 0, 0) > 0 {
-                SendMessageW(kv_combo, CB_SETCURSEL, 0, 0);
-            }
-        }
-    }
-
-    // reasoning combo
-    let reason = get_ctrl(page, IDC_LAUNCH_REASON);
-    match &p.reasoning_effort {
-        Some(e) => {
-            let t = ws(e);
-            let idx = SendMessageW(reason, CB_FINDSTRINGEXACT, -1isize as usize, t.as_ptr() as LPARAM) as i32;
-            SendMessageW(reason, CB_SETCURSEL, if idx >= 0 { idx as usize } else { 0 }, 0);
-        }
-        None => { SendMessageW(reason, CB_SETCURSEL, 0, 0); }
-    }
-
-    // fit max tokens
-    let fit = get_ctrl(page, IDC_LAUNCH_FITMAX);
-    SendMessageW(
-        fit,
-        BM_SETCHECK,
-        if p.fit_max_tokens.unwrap_or(false) { BST_CHECKED as usize } else { BST_UNCHECKED as usize },
-        0,
-    );
-}
-
-fn fmt_f(v: f64) -> String {
-    if v == v.trunc() {
-        format!("{}", v as i64)
-    } else {
-        format!("{v}")
-    }
-}
-
-unsafe fn preset_from_editor(app: &App) -> Preset {
-    let page = app.pages[TAB_LAUNCH];
-    let get_text = |id: u32| -> String {
-        let mut buf = vec![0u16; 256];
-        let n = SendMessageW(get_ctrl(page, id), WM_GETTEXT, buf.len() as usize, buf.as_mut_ptr() as LPARAM) as usize;
-        String::from_utf16_lossy(&buf[..n]).trim().to_string()
-    };
-    let parse_i = |s: String| -> Option<i64> { s.parse().ok() };
-    let parse_f = |s: String| -> Option<f64> { s.parse().ok() };
-
-    let mut p = Preset {
-        name: String::new(),
-        model: None,
-        max_context: parse_i(get_text(IDC_LAUNCH_CONTEXT)),
-        kv: None,
-        fit_max_tokens: None,
-        max_running: parse_i(get_text(IDC_LAUNCH_MAXRUN)),
-        temperature: parse_f(get_text(IDC_LAUNCH_TEMP)),
-        top_p: parse_f(get_text(IDC_LAUNCH_TOPP)),
-        top_k: parse_i(get_text(IDC_LAUNCH_TOPK)),
-        reasoning_effort: None,
-        ram_reserve_mib: parse_i(get_text(IDC_LAUNCH_RAMRES)),
-        vram_reserve_mib: parse_i(get_text(IDC_LAUNCH_VRAMRES)),
-        resident_budget_gib: parse_f(get_text(IDC_LAUNCH_RESBUDGET)),
-    };
-
-    let combo_text = |hwnd: HWND, sel: isize| -> String {
-        let mut buf = vec![0u16; 512];
-        SendMessageW(hwnd, CB_GETLBTEXT, sel as usize, buf.as_mut_ptr() as LPARAM);
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..end])
-    };
-
-    let model_combo = get_ctrl(page, IDC_LAUNCH_MODEL_COMBO);
-    let sel = SendMessageW(model_combo, CB_GETCURSEL, 0, 0);
-    if sel >= 0 {
-        let text = combo_text(model_combo, sel as isize);
-        if !text.is_empty() {
-            p.model = Some(text);
-        }
-    }
-
-    let kv_combo = get_ctrl(page, IDC_LAUNCH_KV_COMBO);
-    let sel = SendMessageW(kv_combo, CB_GETCURSEL, 0, 0);
-    if sel >= 0 {
-        let text = combo_text(kv_combo, sel as isize);
-        if !text.is_empty() {
-            p.kv = Some(text);
-        }
-    }
-
-    let reason = get_ctrl(page, IDC_LAUNCH_REASON);
-    let sel = SendMessageW(reason, CB_GETCURSEL, 0, 0);
-    if sel > 0 {
-        let text = combo_text(reason, sel as isize);
-        if !text.is_empty() && text != "(default)" {
-            p.reasoning_effort = Some(text);
-        }
-    }
-
-    let fit = get_ctrl(page, IDC_LAUNCH_FITMAX);
-    let checked = SendMessageW(fit, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-    p.fit_max_tokens = Some(checked);
-
-    if let Some(i) = app.sel_preset {
-        if let Some(cur) = app.presets.get(i) {
-            p.name = cur.name.clone();
-        }
-    }
-    p
-}
-
-unsafe fn save_current_preset(app: &mut App) {
-    let idx = match app.sel_preset {
-        Some(i) => i,
-        None => {
-            msg_warn(app.hwnd, "Select a preset first (or use 'Save as…').");
-            return;
-        }
-    };
-    if idx >= app.presets.len() {
-        return;
-    }
-    let mut p = preset_from_editor(app);
-    p.name = app.presets[idx].name.clone();
-    app.presets[idx] = p;
-    match save_presets(&app.layout, &app.presets) {
-        Ok(()) => {
-            app.last_msg = format!("Preset '{}' saved", app.presets[idx].name);
-        }
-        Err(e) => app.last_msg = format!("Save failed: {e}"),
-    }
-    update_status_texts(app);
-}
-
-// ---------------------------------------------------------------- library UI
-
-unsafe fn refresh_library(app: &mut App) {
-    if app.lib_filtering {
-        return;
-    }
-    app.lib_filtering = true;
-    let layout = app.layout.clone();
-    let hw = app.hw.clone();
-    spawn_worker(app.hwnd, move || {
-        let lib = build_library(&layout, &hw);
-        WorkerResult::Library { lib, hw }
-    });
-}
-
-unsafe fn fill_library_list(app: &mut App) {
-    let list = get_ctrl(app.pages[TAB_MODELS], IDC_LIB_LIST);
-    if list.is_null() {
-        return;
-    }
-    SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
-    let mut count = 0i32;
-    for row in &app.lib {
-        if app.lib_only_fit && row.fit.starts_with("No") {
-            continue;
-        }
-        let cells = [
-            row.name.clone(),
-            row.family_name.clone(),
-            if row.installed { "yes".to_string() } else { "—".to_string() },
-            row.size_gib.map(|v| format!("{v:.1} GiB")).unwrap_or_else(|| "—".to_string()),
-            row.kv.join(", "),
-            format!("{} — {}", row.fit, row.fit_detail),
-        ];
-        let mut item = LVITEMW {
-            mask: LVIF_TEXT,
-            iItem: count,
-            iSubItem: 0,
-            ..std::mem::zeroed()
-        };
-        let t0 = ws(&cells[0]);
-        item.pszText = t0.as_ptr() as *mut u16;
-        SendMessageW(list, LVM_INSERTITEMW, count as usize, &mut item as *mut _ as LPARAM);
-        for (sub, text) in cells.iter().enumerate().skip(1) {
-            let mut item = LVITEMW {
-                mask: LVIF_TEXT,
-                iItem: count,
-                iSubItem: sub as i32,
-                ..std::mem::zeroed()
-            };
-            let t = ws(text);
-            item.pszText = t.as_ptr() as *mut u16;
-            SendMessageW(list, LVM_SETITEMW, 0, &mut item as *mut _ as LPARAM);
-        }
-        count += 1;
-    }
-    let status = get_ctrl(app.pages[TAB_MODELS], IDC_LIB_STATUS);
-    let installed = app.lib.iter().filter(|r| r.installed).count();
-    let txt = ws(&format!("{} packs · {} installed", app.lib.len(), installed));
-    SendMessageW(status, WM_SETTEXT, 0, txt.as_ptr() as LPARAM);
-    update_lib_detail(app);
-}
-
-unsafe fn update_lib_detail(app: &mut App) {
-    let detail = get_ctrl(app.pages[TAB_MODELS], IDC_LIB_DETAIL);
-    if detail.is_null() {
-        return;
-    }
-    let rows: Vec<LibraryRow> = app
-        .lib
-        .iter()
-        .filter(|r| !app.lib_only_fit || !r.fit.starts_with("No"))
-        .cloned()
-        .collect();
-    let row = app.lib_sel.and_then(|i| rows.get(i).cloned());
-    let text = match &row {
-        None => "Select a pack for details.".to_string(),
-        Some(r) => {
-            let mut t = format!("{} — {}", r.fit, r.fit_detail);
-            let mut extra: Vec<String> = Vec::new();
-            if let Some(p) = &r.installed_path {
-                extra.push(format!("Installed at: {}", p.display()));
-            }
-            if !r.suggested_kv.is_empty() {
-                extra.push(format!(
-                    "Suggested KV: {} @ {} context.",
-                    r.suggested_kv,
-                    fmt_num(r.suggested_context as i64)
-                ));
-            }
-            if !extra.is_empty() {
-                t.push(' ');
-                t.push_str(&extra.join(" "));
-            }
-            if !r.notes.is_empty() {
-                t.push('\n');
-                t.push_str(&r.notes);
-            }
-            if r.downloadable {
-                t.push_str(&format!("\nDownload source: huggingface.co/{}", r.repo));
-            }
-            t
-        }
-    };
-    let tw = ws(&text);
-    SendMessageW(detail, WM_SETTEXT, 0, tw.as_ptr() as LPARAM);
-    let can_dl = row.as_ref().map(|r| r.downloadable).unwrap_or(false);
-    EnableWindow(get_ctrl(app.pages[TAB_MODELS], IDC_LIB_DOWNLOAD), if can_dl { 1 } else { 0 });
-}
-
-unsafe fn download_selected(app: &mut App) {
-    if app.busy || app.dl.is_some() {
-        return;
-    }
-    let idx = match app.lib_sel {
-        Some(i) => i,
-        None => {
-            msg_warn(app.hwnd, "Select a model pack first.");
-            return;
-        }
-    };
-    let rows: Vec<LibraryRow> = app
-        .lib
-        .iter()
-        .filter(|r| !app.lib_only_fit || !r.fit.starts_with("No"))
-        .cloned()
-        .collect();
-    let row = match rows.get(idx) {
-        Some(r) => r.clone(),
-        None => return,
-    };
-    if !row.downloadable || row.repo.is_empty() || row.file.is_empty() {
-        msg_warn(app.hwnd, "This pack cannot be downloaded (no Hugging Face repository listed).");
-        return;
-    }
-    if row.installed {
-        msg_info(app.hwnd, "This model is already installed.", "Beacon");
-        return;
-    }
-    let downloads = app.layout.downloads_dir();
-    let _ = std::fs::create_dir_all(&downloads);
-    let final_path = downloads.join(&row.file);
-    let part = downloads.join(format!("{}.part", row.file));
-    if final_path.is_file() {
-        msg_info(app.hwnd, &format!("Already downloaded:\n{}", final_path.display()), "Beacon");
-        return;
-    }
-    let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    let total = row.size_gib.map(|g| (g * 1024.0 * 1024.0 * 1024.0) as u64);
-    if have > 0 {
-        let total_s = total.map(fmt_bytes).unwrap_or_else(|| "?".to_string());
-        if !msg_confirm(app.hwnd, &format!("A partial download exists ({} of {}). Resume?", fmt_bytes(have), total_s), "Beacon") {
-            return;
-        }
-    }
-    let url = hf_resolve_url(&row.repo, &row.file);
-    match downloads::start(&url, part.clone(), total) {
-        Ok(dl) => {
-            app.dl = Some(dl.clone());
-            app.dl_dest = Some(final_path);
-            app.dl_kind = DlKind::Model;
-            app.busy = true;
-            open_progress_dialog(app, &format!("Downloading {}", row.file));
-            update_status_texts(app);
-        }
-        Err(e) => {
-            app.last_msg = e.clone();
-            update_status_texts(app);
-            msg_error(app.hwnd, &e);
-        }
-    }
-}
-
-unsafe fn install_selected_download(app: &mut App) {
-    let downloads = app.layout.downloads_dir();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&downloads) {
-        candidates = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().map(|x| x == "basalt").unwrap_or(false))
-            .collect();
-    }
-    candidates.sort();
-    if candidates.is_empty() {
-        msg_info(app.hwnd, "No completed .basalt downloads in the downloads folder.", "Beacon");
-        return;
-    }
-    let src = candidates[0].clone();
-    let dest_dir = app.layout.models_dir();
-    let _ = std::fs::create_dir_all(&dest_dir);
-    let dest = dest_dir.join(src.file_name().unwrap());
-    if dest.exists() {
-        msg_error(app.hwnd, &format!("A model with that name already exists:\n{}", dest.display()));
-        return;
-    }
-    if !msg_confirm(app.hwnd, &format!("Move {} into the models folder?", src.display()), "Beacon") {
-        return;
-    }
-    let result: std::io::Result<()> = std::fs::rename(&src, &dest).or_else(|_| {
-        std::fs::copy(&src, &dest)?;
-        std::fs::remove_file(&src)?;
-        Ok(())
-    });
-    match result {
-        Ok(()) => {
-            log_line(&app.layout, &format!("Installed download to models: {}", dest.display()));
-            app.last_msg = format!("Installed {}", dest.file_name().unwrap_or_default().to_string_lossy());
-            update_status_texts(app);
-            refresh_library(app);
-        }
-        Err(e) => {
-            app.last_msg = format!("Install failed: {e}");
-            update_status_texts(app);
-            msg_error(app.hwnd, &format!("Failed to move the download: {e}"));
-        }
-    }
-}
-
-// ---------------------------------------------------------------- versions UI
-
-unsafe fn clean_up_releases(app: &mut App) {
-    if app.busy {
-        return;
-    }
-    let keep = active_release(&app.layout).map(|r| r.dir);
-    let prompt = match &keep {
-        Some(d) => format!(
-            "Remove older release folders now?\n\nKeeping the active release:\n{}\n\nOnly provably safe folders are removed; anything doubtful is kept and reported with a reason.",
-            d.display()
-        ),
-        None => "No release is currently active.\n\nRemove older release folders now?\n\nOnly provably safe folders are removed; anything doubtful is kept and reported with a reason.".to_string(),
-    };
-    if !msg_confirm(app.hwnd, &prompt, "Clean up old releases?") {
-        return;
-    }
-    let keep_dir = keep.unwrap_or_else(|| app.layout.releases_dir());
-    let layout = app.layout.clone();
-    app.busy = true;
-    app.last_msg = "Cleaning up old releases…".into();
-    update_status_texts(app);
-    spawn_worker(app.hwnd, move || {
-        WorkerResult::CleanupReport {
-            report: cleanup_old_releases(&layout, &keep_dir),
-        }
-    });
-}
-
-unsafe fn refresh_releases(app: &mut App) {
-    let layout = app.layout.clone();
-    spawn_worker(app.hwnd, move || {
-        let rels = list_releases(&layout);
-        WorkerResult::Releases { rels }
-    });
-}
-
-unsafe fn fill_versions_list(app: &mut App) {
-    let list = get_ctrl(app.pages[TAB_VERSIONS], IDC_VER_LIST);
-    if list.is_null() {
-        return;
-    }
-    SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
-    let current = active_release(&app.layout);
-    for (i, rel) in app.releases.iter().enumerate() {
-        let is_active = current.as_ref().map(|c| c.dir == rel.dir).unwrap_or(false);
-        let cells = [
-            rel.tag.clone(),
-            if rel.complete() { "complete".to_string() } else { "incomplete".to_string() },
-            if is_active { "●".to_string() } else { String::new() },
-            rel.dir.to_string_lossy().into_owned(),
-        ];
-        let mut item = LVITEMW {
-            mask: LVIF_TEXT,
-            iItem: i as i32,
-            iSubItem: 0,
-            ..std::mem::zeroed()
-        };
-        let t0 = ws(&cells[0]);
-        item.pszText = t0.as_ptr() as *mut u16;
-        SendMessageW(list, LVM_INSERTITEMW, i as usize, &mut item as *mut _ as LPARAM);
-        for (sub, text) in cells.iter().enumerate().skip(1) {
-            let mut item = LVITEMW {
-                mask: LVIF_TEXT,
-                iItem: i as i32,
-                iSubItem: sub as i32,
-                ..std::mem::zeroed()
-            };
-            let t = ws(text);
-            item.pszText = t.as_ptr() as *mut u16;
-            SendMessageW(list, LVM_SETITEMW, 0, &mut item as *mut _ as LPARAM);
-        }
-    }
-    let info = get_ctrl(app.pages[TAB_VERSIONS], IDC_VER_INFO);
-    let txt = match &current {
-        Some(c) => format!("Active release: {}  ·  {} installed", c.tag, app.releases.len()),
-        None => format!("No active release (flat root install or none). {} folders found.", app.releases.len()),
-    };
-    let t = ws(&txt);
-    SendMessageW(info, WM_SETTEXT, 0, t.as_ptr() as LPARAM);
-}
-
-unsafe fn activate_selected_release(app: &mut App) {
-    let idx = match app.rel_sel {
-        Some(i) => i,
-        None => {
-            msg_warn(app.hwnd, "Select a release first.");
-            return;
-        }
-    };
-    let rel = match app.releases.get(idx) {
-        Some(r) => r.clone(),
-        None => return,
-    };
-    if !rel.complete() {
-        msg_error(app.hwnd, &format!("{} is incomplete; refusing to activate.", rel.tag));
-        return;
-    }
-    let st = basalt_status();
-    if st.running {
-        msg_error(app.hwnd, "Basalt is running. Stop it before switching versions.");
-        return;
-    }
-    if !msg_confirm(app.hwnd, &format!("Switch the active release to {}?", rel.tag), "Beacon") {
-        return;
-    }
-    match switch_current(&app.layout, &rel.dir) {
-        Ok(()) => {
-            log_line(&app.layout, &format!("Switched active release to {}", rel.tag));
-            app.last_msg = format!("Active release: {}", rel.tag);
-            update_status_texts(app);
-            refresh_releases(app);
-        }
-        Err(e) => {
-            app.last_msg = e.clone();
-            update_status_texts(app);
-            msg_error(app.hwnd, &e);
-        }
-    }
-}
-
-unsafe fn check_for_updates(app: &mut App) {
-    if app.busy {
-        return;
-    }
-    app.busy = true;
-    app.last_msg = "Checking GitHub for updates…".into();
-    update_status_texts(app);
-    let current_tag = active_release(&app.layout).map(|r| r.tag).unwrap_or_default();
-    spawn_worker(app.hwnd, move || {
-        match fetch_latest_release() {
-            Ok(rel) => {
-                let up_to_date = parse_version(&rel.tag)
-                    .zip(parse_version(&current_tag))
-                    .map(|(l, c)| l <= c)
-                    .unwrap_or(false);
-                WorkerResult::UpdateFound { rel, up_to_date }
-            }
-            Err(e) => WorkerResult::UpdateError { msg: e },
-        }
-    });
-}
-
-unsafe fn prompt_install_update(app: &mut App) {
-    let rel = match app.pending_update.clone() {
-        Some(r) => r,
-        None => return,
-    };
-    let asset = match rel.windows_asset() {
-        Some(a) => a.clone(),
-        None => {
-            msg_warn(app.hwnd, "The latest GitHub release has no Windows zip asset.");
-            return;
-        }
-    };
-    let sha = asset.sha256();
-    if sha.is_empty() {
-        if !msg_confirm(
-            app.hwnd,
-            &format!(
-                "{} is available, but GitHub publishes no SHA-256 digest for it.\nInstall without integrity verification?",
-                rel.tag
-            ),
-            "Beacon",
-        ) {
-            return;
-        }
-    } else if !msg_confirm(
-        app.hwnd,
-        &format!("{} is available. Download and install it now?", rel.tag),
-        "Beacon",
-    ) {
-        return;
-    }
-    start_update_download(app, rel, asset, sha);
-}
-
-unsafe fn start_update_download(app: &mut App, rel: UpstreamRelease, asset: ReleaseAsset, sha: String) {
-    let downloads = app.layout.downloads_dir();
-    let _ = std::fs::create_dir_all(&downloads);
-    let zip_path = downloads.join(format!("beacon-{}-windows.zip", rel.tag));
-    let part = downloads.join(format!("beacon-{}-windows.zip.part", rel.tag));
-    app.busy = true;
-    match downloads::start(&asset.url, part.clone(), Some(asset.size)) {
-        Ok(dl) => {
-            app.dl = Some(dl.clone());
-            app.dl_dest = Some(zip_path.clone());
-            app.dl_kind = DlKind::Update;
-            open_progress_dialog(app, &format!("Downloading {} …", rel.tag));
-            let layout = app.layout.clone();
-            let rel_tag = rel.tag.clone();
-            let zip_final = zip_path.clone();
-            let part_final = part.clone();
-            std::thread::spawn(move || {
-                let state = dl.wait();
-                match state {
-                    DlState::Done => {
-                        let _ = std::fs::rename(&part_final, &zip_final);
-                        match install_release_zip(&layout, &zip_final, &rel_tag, &sha, !sha.is_empty()) {
-                            Ok(release) => {
-                                let _ = std::fs::remove_file(&zip_final);
-                                unsafe {
-                                    post_result(
-                                        main_hwnd(),
-                                        WorkerResult::Info {
-                                            msg: format!(
-                                                "Installed {}. Old releases can be cleaned up on the Versions tab.",
-                                                release.tag
-                                            ),
-                                        },
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                unsafe {
-                                    post_result(main_hwnd(), WorkerResult::UpdateError { msg: e });
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        // Cancelled/Failed: tick_download already reported it.
-                    }
-                }
-            });
-            update_status_texts(app);
-        }
-        Err(e) => {
-            app.busy = false;
-            app.last_msg = e.clone();
-            update_status_texts(app);
-            msg_error(app.hwnd, &e);
-        }
-    }
-}
-
-unsafe fn tick_download(app: &mut App) {
-    let dl = match app.dl.as_ref() {
-        Some(d) => d,
-        None => {
-            if app.setup_mode && !app.progress_hwnd.is_null() {
-                let stage = SETUP_STAGE.lock().map(|g| g.clone()).unwrap_or_default();
-                if !stage.is_empty() {
-                    let t = ws(&stage);
-                    SendMessageW(GetDlgItem(app.progress_hwnd, 701), WM_SETTEXT, 0, t.as_ptr() as LPARAM);
-                }
-            }
-            return;
-        }
-    };
-    let state = dl.state();
-    if !app.progress_hwnd.is_null() {
-        let label = downloads::progress_label(dl);
-        let t = ws(&label);
-        SendMessageW(GetDlgItem(app.progress_hwnd, 701), WM_SETTEXT, 0, t.as_ptr() as LPARAM);
-        let (done, total, _) = dl.progress();
-        if let Some(t) = total {
-            if t > 0 {
-                let pct = ((done as f64 / t as f64) * 100.0) as i32;
-                SendMessageW(GetDlgItem(app.progress_hwnd, 700), PBM_SETPOS, pct as usize, 0);
-            }
-        }
-    }
-    match state {
-        DlState::Done => {
-            if app.dl_kind == DlKind::Model {
-                if let Some(dest) = app.dl_dest.clone() {
-                    let part = app.dl.as_ref().unwrap().dest.clone();
-                    let _ = std::fs::rename(&part, &dest);
-                    app.dl = None;
-                    app.dl_dest = None;
-                    KillTimer(app.hwnd, TIMER_DL);
-                    close_progress_dialog(app);
-                    app.busy = false;
-                    let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                    let msg = if msg_confirm(
-                        app.hwnd,
-                        &format!(
-                            "Download complete: {name} ({})\n\nInstall it into the models folder now?",
-                            fmt_bytes(size)
-                        ),
-                        "Install model",
-                    ) {
-                        install_download_file(app, &dest)
-                    } else {
-                        format!("Saved {name} in the downloads folder. Use 'Install selected download' to move it into models later.")
-                    };
-                    handle_worker_result(app, WorkerResult::Info { msg });
-                    refresh_library(app);
-                }
-            }
-            // Update kind: the update worker thread handles rename/install.
-        }
-        DlState::Cancelled => {
-            app.dl = None;
-            app.dl_dest = None;
-            KillTimer(app.hwnd, TIMER_DL);
-            close_progress_dialog(app);
-            handle_worker_result(app, WorkerResult::Info {
-                msg: "Download cancelled — the partial file is kept and the next attempt resumes.".into(),
-            });
-        }
-        DlState::Failed(e) => {
-            app.dl = None;
-            app.dl_dest = None;
-            KillTimer(app.hwnd, TIMER_DL);
-            close_progress_dialog(app);
-            handle_worker_result(app, WorkerResult::UpdateError { msg: e });
-        }
-        DlState::Running => {}
-    }
-}
-
-// ---------------------------------------------------------------- models: delete / import
-
-/// Move a completed `.basalt` download into the models folder.
-fn install_download_file(app: &mut App, src: &Path) -> String {
-    let dest_dir = app.layout.models_dir();
-    let _ = std::fs::create_dir_all(&dest_dir);
-    let dest = dest_dir.join(src.file_name().unwrap_or_default());
-    if dest.exists() {
-        return format!("A model with that name already exists: {}", dest.display());
-    }
-    let result: std::io::Result<()> = std::fs::rename(src, &dest).or_else(|_| {
-        std::fs::copy(src, &dest)?;
-        std::fs::remove_file(src)?;
-        Ok(())
-    });
-    match result {
-        Ok(()) => {
-            log_line(&app.layout, &format!("Installed download to models: {}", dest.display()));
-            format!("Installed {}", dest.file_name().unwrap_or_default().to_string_lossy())
-        }
-        Err(e) => format!("Install failed: {e}"),
-    }
-}
-
-unsafe fn delete_selected_model(app: &mut App) {
-    let rows: Vec<LibraryRow> = app
-        .lib
-        .iter()
-        .filter(|r| !app.lib_only_fit || !r.fit.starts_with("No"))
-        .cloned()
-        .collect();
-    let row = match app.lib_sel.and_then(|i| rows.get(i).cloned()) {
-        Some(r) => r,
-        None => {
-            msg_warn(app.hwnd, "Select an installed model in the list first.");
-            return;
-        }
-    };
-    let path = match &row.installed_path {
-        Some(p) if row.installed => p.clone(),
-        _ => {
-            msg_warn(app.hwnd, "The selected row is not an installed model file. Installed models show 'yes' in the Installed column.");
-            return;
-        }
-    };
-    if basalt_status().running {
-        msg_error(app.hwnd, "Basalt is running. Stop it before deleting a model file.");
-        return;
-    }
-    let size = std::fs::metadata(&path).map(|m| fmt_bytes(m.len())).unwrap_or_default();
-    if !msg_confirm(
-        app.hwnd,
-        &format!(
-            "Delete {} ({size})?\n\nThis permanently removes the model file from the models folder.\n{}",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            path.display()
-        ),
-        "Delete model",
-    ) {
-        return;
-    }
-    match std::fs::remove_file(long_path(&path)) {
-        Ok(()) => {
-            log_line(&app.layout, &format!("Deleted model {}", path.display()));
-            app.last_msg = format!("Deleted {}", path.file_name().unwrap_or_default().to_string_lossy());
-            update_status_texts(app);
-            app.lib_sel = None;
-            refresh_library(app);
-        }
-        Err(e) => {
-            app.last_msg = format!("Delete failed: {e}");
-            update_status_texts(app);
-            msg_error(app.hwnd, &format!("Could not delete {}: {e}", path.display()));
-        }
-    }
-}
-
-unsafe fn import_models_from_folder(app: &mut App) {
-    if app.busy {
-        return;
-    }
-    let folder = match pick_folder(app.hwnd, "Choose a folder containing .basalt model files") {
-        Some(f) => PathBuf::from(f),
-        None => return,
-    };
-    let mut files: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&folder) {
-        files = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().map(|e| e == "basalt").unwrap_or(false))
-            .collect();
-    }
-    files.sort();
-    let dest_dir = app.layout.models_dir();
-    let _ = std::fs::create_dir_all(&dest_dir);
-    let to_copy: Vec<PathBuf> = files
-        .into_iter()
-        .filter(|p| !dest_dir.join(p.file_name().unwrap_or_default()).exists())
-        .collect();
-    if to_copy.is_empty() {
-        msg_info(app.hwnd, "No new .basalt files to import from that folder (they are already installed or the folder has none).", "Import models");
-        return;
-    }
-    let total: u64 = to_copy.iter().filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len())).sum();
-    if !msg_confirm(
-        app.hwnd,
-        &format!(
-            "Copy {} model file(s) ({}) into the models folder?\n\nFrom: {}\nTo:   {}",
-            to_copy.len(),
-            fmt_bytes(total),
-            folder.display(),
-            dest_dir.display()
-        ),
-        "Import models",
-    ) {
-        return;
-    }
-    app.busy = true;
-    app.last_msg = "Importing models…".into();
-    update_status_texts(app);
-    open_setup_dialog(app, "Importing models");
-    let layout = app.layout.clone();
-    spawn_worker(app.hwnd, move || {
-        let stage = |s: &str| {
-            if let Ok(mut g) = SETUP_STAGE.lock() {
-                *g = s.to_string();
-            }
-        };
-        let dest_dir = layout.models_dir();
-        let _ = std::fs::create_dir_all(&dest_dir);
-        let mut copied = 0usize;
-        let mut copied_bytes = 0u64;
-        let n = to_copy.len();
-        for (i, src) in to_copy.iter().enumerate() {
-            let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let dest = dest_dir.join(&name);
-            match copy_file_with_progress(src, &dest, &|frac, done, total| {
-                stage(&format!(
-                    "Copying {} ({}/{}) — {} / {} ({:.0}%)",
-                    name, i + 1, n, fmt_bytes(done), fmt_bytes(total), frac * 100.0
-                ));
-            }) {
-                Ok(sz) => {
-                    copied += 1;
-                    copied_bytes += sz;
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&dest);
-                    return WorkerResult::Setup {
-                        msg: format!("Import failed while copying {}: {e}", src.display()),
-                        err: true,
-                    };
-                }
-            }
-        }
-        WorkerResult::Setup {
-            msg: format!("Imported {copied} model(s) ({}) into the models folder.", fmt_bytes(copied_bytes)),
-            err: false,
-        }
-    });
 }
 
 /// Copy one file in chunks, reporting progress.
@@ -2821,23 +4007,19 @@ pub fn copy_file_with_progress(
         done += n as u64;
         if done - last_report >= 64 * 1024 * 1024 || done == total {
             last_report = done;
-            stage(if total > 0 { done as f64 / total as f64 } else { 0.0 }, done, total);
+            stage(
+                if total > 0 {
+                    done as f64 / total as f64
+                } else {
+                    0.0
+                },
+                done,
+                total,
+            );
         }
     }
     let _ = fout.sync_all();
     Ok(done)
-}
-
-// ---------------------------------------------------------------- SearXNG management
-
-static SETUP_STAGE: Mutex<String> = Mutex::new(String::new());
-
-unsafe fn open_setup_dialog(app: &mut App, title: &str) {
-    app.setup_mode = true;
-    if let Ok(mut g) = SETUP_STAGE.lock() {
-        g.clear();
-    }
-    open_progress_dialog_ex(app, title, false);
 }
 
 /// What is still missing for a complete setup (None when complete).
@@ -2850,7 +4032,7 @@ fn setup_hint(layout: &Layout) -> Option<String> {
         missing.push("• Models — open the Models tab, then 'Import from folder…' or download a pack from the catalog.".into());
     }
     if !searxng::is_installed(layout) {
-        missing.push("• SearXNG search — open the Search tab and click 'Install SearXNG'.".into());
+        missing.push("• Search — open the Search tab and click 'Install SearXNG'.".into());
     }
     if missing.is_empty() {
         None
@@ -2862,358 +4044,229 @@ fn setup_hint(layout: &Layout) -> Option<String> {
     }
 }
 
-unsafe fn refresh_search_info(app: &mut App) {
-    let info = get_ctrl(app.pages[TAB_SEARCH], IDC_SRX_INFO);
-    let detail = get_ctrl(app.pages[TAB_SEARCH], IDC_SRX_DETAIL);
-    let installed = searxng::is_installed(&app.layout);
-    let ver = searxng::installed_version(&app.layout);
-    let st = searxng_status();
-    let head = if installed {
-        let v = match &ver {
-            Some(v) => format!(
-                "commit {} ({})",
-                v.short(),
-                v.date.get(..10).unwrap_or(&v.date)
-            ),
-            None => "source + runtime installed".to_string(),
+// ---------------------------------------------------------------- eframe App
+
+impl App {
+    fn maybe_dump_state(&mut self) {
+        if !self.debug_state {
+            return;
+        }
+        let sel_name = self
+            .sel_preset
+            .and_then(|i| self.presets.get(i).map(|p| p.name.clone()))
+            .unwrap_or_default();
+        let editor_model = self
+            .ed_model
+            .and_then(|i| self.model_list.get(i).cloned())
+            .unwrap_or_default();
+        let editor_kv = self.kv_formats.get(self.ed_kv).cloned().unwrap_or_default();
+        let editor_reason = REASONS.get(self.ed_reason).cloned().unwrap_or_default();
+        let filtered: Vec<&LibraryRow> = self
+            .lib
+            .iter()
+            .filter(|r| !self.lib_only_fit || !r.fit.starts_with("No"))
+            .collect();
+        let dialog_json = match &self.dialog {
+            None => serde_json::Value::Null,
+            Some(Dialog::Info { title, kind, .. }) => serde_json::json!({
+                "kind": match kind { MsgKind::Info => "info", MsgKind::Warn => "warn", MsgKind::Error => "error" },
+                "title": title,
+            }),
+            Some(Dialog::Confirm { title, .. }) => serde_json::json!({
+                "kind": "confirm",
+                "title": title,
+            }),
+            Some(Dialog::Input { title, value, .. }) => serde_json::json!({
+                "kind": "input",
+                "title": title,
+                "value": value,
+            }),
         };
-        format!(
-            "SearXNG: installed — {v}\nStatus: {}  ·  Web UI http://127.0.0.1:{SEARXNG_PORT}",
-            if st.running {
-                format!("running (PID {})", st.pid.unwrap_or_default())
-            } else {
-                "stopped".to_string()
-            }
-        )
-    } else {
-        "SearXNG: not installed yet.\nClick 'Install SearXNG' to download it (source + a self-contained Python runtime, ~150 MB, no system Python needed).".to_string()
-    };
-    if !info.is_null() {
-        let t = ws(&head);
-        SendMessageW(info, WM_SETTEXT, 0, t.as_ptr() as LPARAM);
-    }
-    let install = get_ctrl(app.pages[TAB_SEARCH], IDC_SRX_INSTALL);
-    if !install.is_null() {
-        let label = if installed { "Update SearXNG" } else { "Install SearXNG" };
-        let t = ws(label);
-        SendMessageW(install, WM_SETTEXT, 0, t.as_ptr() as LPARAM);
-    }
-    let body = format!(
-        "SearXNG is the local metasearch server used as the web-search tool by Pi and other agents.\n\n\
-SearXNG lives entirely inside this folder:\n  source:   {app}\n  runtime:  {rt}  (Python {py} embedded, pip deps inside)\n  settings: {st}\n\n\
-Search endpoint (JSON): http://127.0.0.1:{port}/search?format=json\n\
-Web UI:                 http://127.0.0.1:{port}\n\n\
-How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (searxng/searxng) and the Windows embeddable Python runtime, then installs the Python dependencies into the runtime. No system Python is required, so the folder stays portable.\n  • 'Update SearXNG' replaces the source with the newest GitHub commit and refreshes the dependencies. settings.yml is never overwritten.\n  • 'Repair dependencies' re-runs 'pip install -r requirements.txt'.\n  • 'Edit settings.yml' opens the config (port, engines, limiter, secret_key). Restart SearXNG after editing.\n  • 'Check for updates' compares the installed commit with the latest commit on GitHub.",
-        app = app.layout.searxng_app().display(),
-        rt = app.layout.searxng_runtime().display(),
-        st = app.layout.searxng_settings().display(),
-        py = searxng::PYTHON_EMBED_VERSION,
-        port = SEARXNG_PORT,
-    );
-    if !detail.is_null() {
-        let t = ws(&body);
-        SendMessageW(detail, WM_SETTEXT, 0, t.as_ptr() as LPARAM);
-    }
-}
-
-unsafe fn start_searxng_install(app: &mut App, ver: Option<SearxVersion>) {
-    if app.busy {
-        return;
-    }
-    if searxng_status().running {
-        msg_error(app.hwnd, "SearXNG is running. Stop it before installing or updating.");
-        return;
-    }
-    app.busy = true;
-    app.last_msg = "Setting up SearXNG…".into();
-    update_status_texts(app);
-    open_setup_dialog(app, "SearXNG setup");
-    let layout = app.layout.clone();
-    spawn_worker(app.hwnd, move || {
-        let stage = |s: &str| {
-            if let Ok(mut g) = SETUP_STAGE.lock() {
-                *g = s.to_string();
-            }
-        };
-        let res = (|| -> Result<String, String> {
-            let v = match ver {
-                Some(v) => v,
-                None => {
-                    stage("Checking the latest SearXNG version on GitHub …");
-                    searxng::fetch_latest_commit()?
-                }
-            };
-            searxng::install_or_update(&layout, &v, &stage)
-        })();
-        match res {
-            Ok(msg) => WorkerResult::Setup { msg, err: false },
-            Err(e) => WorkerResult::Setup { msg: e, err: true },
-        }
-    });
-}
-
-unsafe fn check_searxng_updates(app: &mut App) {
-    if app.busy {
-        return;
-    }
-    app.busy = true;
-    app.last_msg = "Checking GitHub for the latest SearXNG commit…".into();
-    update_status_texts(app);
-    let layout = app.layout.clone();
-    spawn_worker(app.hwnd, move || match searxng::fetch_latest_commit() {
-        Ok(latest) => {
-            let up_to_date = searxng::installed_version(&layout)
-                .map(|v| v.commit == latest.commit)
-                .unwrap_or(false);
-            WorkerResult::SearxCheck { latest, up_to_date }
-        }
-        Err(e) => WorkerResult::UpdateError { msg: e },
-    });
-}
-
-unsafe fn repair_searxng_deps(app: &mut App) {
-    if app.busy {
-        return;
-    }
-    if !app.layout.searxng_app().join("requirements.txt").is_file() {
-        msg_info(app.hwnd, "SearXNG source is not installed yet. Click 'Install SearXNG' first.", "Beacon");
-        return;
-    }
-    if searxng_status().running {
-        msg_error(app.hwnd, "SearXNG is running. Stop it before changing its dependencies.");
-        return;
-    }
-    app.busy = true;
-    app.last_msg = "Repairing SearXNG dependencies…".into();
-    update_status_texts(app);
-    open_setup_dialog(app, "SearXNG dependencies");
-    let layout = app.layout.clone();
-    spawn_worker(app.hwnd, move || {
-        let stage = |s: &str| {
-            if let Ok(mut g) = SETUP_STAGE.lock() {
-                *g = s.to_string();
-            }
-        };
-        match searxng::repair_dependencies(&layout, &stage) {
-            Ok(msg) => WorkerResult::Setup { msg, err: false },
-            Err(e) => WorkerResult::Setup { msg: e, err: true },
-        }
-    });
-}
-
-// ---------------------------------------------------------------- dialogs
-
-struct ProgressDialogData {
-    title: String,
-    cancel: bool,
-}
-static PROGRESS_DATA: Mutex<Option<ProgressDialogData>> = Mutex::new(None);
-
-unsafe fn open_progress_dialog(app: &mut App, title: &str) {
-    open_progress_dialog_ex(app, title, true);
-}
-
-unsafe fn open_progress_dialog_ex(app: &mut App, title: &str, cancel: bool) {
-    let hinst = GetModuleHandleW(std::ptr::null());
-    let class = ws("BeaconProgressClass");
-    let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpszClassName: class.as_ptr(),
-        lpfnWndProc: Some(progress_proc),
-        hInstance: hinst,
-        ..std::mem::zeroed()
-    };
-    RegisterClassExW(&wc);
-    *PROGRESS_DATA.lock().unwrap() = Some(ProgressDialogData { title: title.to_string(), cancel });
-    let t = ws(title);
-    let hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        class.as_ptr(),
-        t.as_ptr(),
-        WS_POPUP | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, 440, 150,
-        app.hwnd, 88 as HMENU, hinst, std::ptr::null(),
-    );
-    app.progress_hwnd = hwnd;
-    EnableWindow(app.hwnd, 0);
-    SetTimer(app.hwnd, TIMER_DL, 250, None);
-}
-
-unsafe fn close_progress_dialog(app: &mut App) {
-    app.setup_mode = false;
-    KillTimer(app.hwnd, TIMER_DL);
-    if !app.progress_hwnd.is_null() {
-        DestroyWindow(app.progress_hwnd);
-        app.progress_hwnd = std::ptr::null_mut();
-    }
-    EnableWindow(app.hwnd, 1);
-    SetForegroundWindow(app.hwnd);
-}
-
-unsafe extern "system" fn progress_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_CREATE => {
-            let hinst = GetModuleHandleW(std::ptr::null());
-            let (title, has_cancel) = PROGRESS_DATA
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|d| (d.title.clone(), d.cancel))
-                .unwrap_or_default();
-            let lbl = CreateWindowExW(
-                0, ws("STATIC").as_ptr(), ws(&title).as_ptr(),
-                WS_CHILD | WS_VISIBLE,
-                12, 12, 416, 20, hwnd, 701 as HMENU, hinst, std::ptr::null(),
-            );
-            set_font(lbl, 12);
-            let _bar = CreateWindowExW(
-                0, ws("msctls_progress32").as_ptr(), std::ptr::null(),
-                WS_CHILD | WS_VISIBLE,
-                12, 40, 416, 22, hwnd, 700 as HMENU, hinst, std::ptr::null(),
-            );
-            let cancel = CreateWindowExW(
-                0, ws("BUTTON").as_ptr(), ws("Cancel").as_ptr(),
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
-                320, 84, 108, 32, hwnd, 702 as HMENU, hinst, std::ptr::null(),
-            );
-            set_font(cancel, 12);
-            if !has_cancel {
-                ShowWindow(cancel, SW_HIDE);
-            }
-            0
-        }
-        WM_COMMAND => {
-            if (wparam & 0xFFFF) as u32 == 702 {
-                let app_ptr = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *mut App;
-                if !app_ptr.is_null() {
-                    if let Some(dl) = (&*app_ptr).dl.as_ref() {
-                        dl.cancel();
-                    }
-                }
-            }
-            0
-        }
-        WM_CLOSE => {
-            let app_ptr = GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *mut App;
-            if !app_ptr.is_null() {
-                if let Some(dl) = (&*app_ptr).dl.as_ref() {
-                    dl.cancel();
-                }
-            }
-            DestroyWindow(hwnd);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-#[derive(Clone)]
-struct InputData {
-    prompt: String,
-    default: String,
-}
-static INPUT_DATA: Mutex<Option<InputData>> = Mutex::new(None);
-
-unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_CREATE => {
-            let hinst = GetModuleHandleW(std::ptr::null());
-            let data = INPUT_DATA.lock().unwrap().clone();
-            let (prompt, default) = data.map(|d| (d.prompt, d.default)).unwrap_or_default();
-            let lbl = CreateWindowExW(
-                0, ws("STATIC").as_ptr(), ws(&prompt).as_ptr(),
-                WS_CHILD | WS_VISIBLE,
-                12, 12, 376, 20, hwnd, 801 as HMENU, hinst, std::ptr::null(),
-            );
-            set_font(lbl, 12);
-            let edit = CreateWindowExW(
-                0, ws("EDIT").as_ptr(), ws(&default).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                12, 38, 376, 26, hwnd, 802 as HMENU, hinst, std::ptr::null(),
-            );
-            set_font(edit, 12);
-            let ok = CreateWindowExW(
-                0, ws("BUTTON").as_ptr(), ws("OK").as_ptr(),
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32 | BS_DEFPUSHBUTTON as u32,
-                180, 76, 90, 30, hwnd, 803 as HMENU, hinst, std::ptr::null(),
-            );
-            let cancel = CreateWindowExW(
-                0, ws("BUTTON").as_ptr(), ws("Cancel").as_ptr(),
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
-                280, 76, 90, 30, hwnd, 804 as HMENU, hinst, std::ptr::null(),
-            );
-            set_font(ok, 12);
-            set_font(cancel, 12);
-            let _ = SetFocus(edit);
-            0
-        }
-        WM_COMMAND => {
-            let id = (wparam & 0xFFFF) as u32;
-            if id == 803 {
-                let edit = GetDlgItem(hwnd, 802);
-                let mut buf = vec![0u16; 512];
-                let n = SendMessageW(edit, WM_GETTEXT, buf.len() as usize, buf.as_mut_ptr() as LPARAM) as usize;
-                let text = String::from_utf16_lossy(&buf[..n]);
-                *INPUT_RESULT.lock().unwrap() = Some(text);
-                DestroyWindow(hwnd);
-            } else if id == 804 {
-                *INPUT_RESULT.lock().unwrap() = None;
-                DestroyWindow(hwnd);
-            }
-            0
-        }
-        WM_CLOSE => {
-            *INPUT_RESULT.lock().unwrap() = None;
-            DestroyWindow(hwnd);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-fn input_box(parent: HWND, title: &str, prompt: &str, default: &str) -> Option<String> {
-    unsafe {
-        let hinst = GetModuleHandleW(std::ptr::null());
-        let class = ws("BeaconInputClass");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpszClassName: class.as_ptr(),
-            lpfnWndProc: Some(input_proc),
-            hInstance: hinst,
-            ..std::mem::zeroed()
-        };
-        RegisterClassExW(&wc);
-        *INPUT_DATA.lock().unwrap() = Some(InputData {
-            prompt: prompt.to_string(),
-            default: default.to_string(),
+        let ppp = self.ctx.pixels_per_point();
+        let scr = self.ctx.content_rect();
+        let pointer = self.ctx.input(|i| i.pointer.latest_pos()).map(|p| [p.x, p.y]);
+        let interact = self.ctx.input(|i| i.pointer.interact_pos()).map(|p| [p.x, p.y]);
+        let value = serde_json::json!({
+            "tab": self.tab,
+            "tab_name": TAB_NAMES[self.tab],
+            "pixels_per_point": ppp,
+            "screen_rect": [scr.min.x, scr.min.y, scr.width(), scr.height()],
+            "pointer": pointer,
+            "interact": interact,
+            "presets": self.presets.len(),
+            "sel_preset": self.sel_preset,
+            "sel_preset_name": sel_name,
+            "preset_names": self.presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            "overview_preset": self.ov_preset,
+            "editor": {
+                "model": editor_model,
+                "models": self.model_list,
+                "context": self.ed_context,
+                "kv": editor_kv,
+                "temperature": self.ed_temp,
+                "top_p": self.ed_topp,
+                "top_k": self.ed_topk,
+                "reasoning": editor_reason,
+                "max_running": self.ed_maxrun,
+                "ram_reserve": self.ed_ramres,
+                "vram_reserve": self.ed_vramres,
+                "resident_budget": self.ed_resbudget,
+                "fit_max": self.ed_fitmax,
+            },
+            "lib_total": self.lib.len(),
+            "lib_filtered": filtered.len(),
+            "lib_only_fit": self.lib_only_fit,
+            "lib_sel": self.lib_sel,
+            "lib_row_names": filtered.iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
+            "lib_detail": self.library_detail_text(),
+            "releases": self.releases.len(),
+            "rel_sel": self.rel_sel,
+            "release_tags": self.releases.iter().map(|r| r.tag.clone()).collect::<Vec<_>>(),
+            "log_source": self.log_source,
+            "log_source_name": LOG_SOURCES[self.log_source].0,
+            "log_len": self.log_cache.len(),
+            "log_lines": self.log_cache.lines().count(),
+            "log_follow": self.log_follow,
+            "search_installed": self.search_installed,
+            "search_info": self.search_info,
+            "busy": self.busy,
+            "last_msg": self.last_msg,
+            "dl_kind": if self.dl.is_some() { Some(match self.dl_kind { DlKind::Model => "model", DlKind::Update => "update" }) } else { None },
+            "dl_state": self.dl.as_ref().map(|d| format!("{:?}", d.state())),
+            "progress_title": self.progress_title,
+            "setup_mode": self.setup_mode,
+            "dialog": dialog_json,
+            "warnings": self.warnings,
+            "status_basalt": fmt_service_status(&self.bs, "Basalt"),
+            "status_searxng": fmt_service_status(&self.ss, "SearXNG"),
+            "autostart": self.autostart_on,
+            "tray": self.tray.is_some(),
+            "pending_hide": self.pending_hide,
+            "settings": {
+                "start_minimized": self.settings.start_minimized,
+                "pi_sync": self.settings.pi_sync,
+            },
+            "rects": self.debug_rects,
         });
-        let t = ws(title);
-        let hwnd = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            class.as_ptr(),
-            t.as_ptr(),
-            WS_POPUP | WS_VISIBLE,
-            CW_USEDEFAULT, CW_USEDEFAULT, 400, 120,
-            parent, 87 as HMENU, hinst, std::ptr::null(),
-        );
-        EnableWindow(parent, 0);
-        let mut pr: RECT = std::mem::zeroed();
-        GetWindowRect(parent, &mut pr);
-        let x = pr.left + ((pr.right - pr.left) - 400) / 2;
-        let y = pr.top + ((pr.bottom - pr.top) - 120) / 2;
-        MoveWindow(hwnd, x.max(0), y.max(0), 400, 120, 1);
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            if IsWindow(hwnd) == 0 {
-                break;
+        let dir = self.layout.logs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("state-dump.json");
+        if let Ok(text) = serde_json::to_string_pretty(&value) {
+            let tmp = dir.join("state-dump.json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
             }
         }
-        EnableWindow(parent, 1);
-        SetForegroundWindow(parent);
-        INPUT_RESULT.lock().unwrap().take()
     }
 }
 
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ctx = ctx.clone();
+        if self.pending_hide {
+            self.pending_hide = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        while self.wake_rx.try_recv().is_ok() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        self.poll_tray(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.ctx = ctx.clone();
+        self.debug_rects.clear();
+
+        // drain worker results
+        while let Ok(r) = self.rx.try_recv() {
+            self.handle_worker_result(r);
+        }
+        // window close behaviour
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.settings.start_minimized && !self.exiting {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                self.exiting = true;
+            }
+        }
+        self.handle_shortcuts(&ctx);
+
+        // timers
+        let now = Instant::now();
+        if now >= self.next_status {
+            self.tick_status();
+            self.next_status = now + Duration::from_millis(1500);
+        }
+        if self.tab == TAB_LOGS && now >= self.next_log {
+            self.tick_log();
+            self.next_log = now + Duration::from_secs(1);
+        }
+        if self.progress_open() && now >= self.next_dl {
+            self.tick_download();
+            self.next_dl = now + Duration::from_millis(250);
+        }
+
+        // panels
+        egui::Panel::left("beacon_sidebar")
+            .exact_size(210.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(Margin::same(10)),
+            )
+            .show(ui, |ui| self.sidebar(ui));
+        egui::Panel::bottom("beacon_statusbar")
+            .exact_size(28.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(Margin { left: 10, right: 10, top: 4, bottom: 4 }),
+            )
+            .show(ui, |ui| self.status_bar(ui));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG)
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ui, |ui| self.content(ui));
+
+        self.show_modals(&ctx);
+
+        // schedule next repaint
+        let mut after_ms = 1500u64;
+        if self.tab == TAB_LOGS {
+            after_ms = after_ms.min(1000);
+        }
+        if self.progress_open() {
+            after_ms = after_ms.min(250);
+        }
+        ctx.request_repaint_after(Duration::from_millis(after_ms));
+
+        self.maybe_dump_state();
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cleanup();
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG.to_normalized_gamma_f32()
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if !self.cleaned_up {
+            self.cleanup();
+        }
+    }
+}

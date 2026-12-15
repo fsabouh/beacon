@@ -1,6 +1,7 @@
 // BEACON — lightweight local-model launcher for Windows (native Win32).
 // Entry point: no console window, ever.
 #![windows_subsystem = "windows"]
+#![recursion_limit = "256"]
 
 mod app;
 mod core;

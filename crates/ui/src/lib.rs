@@ -19,6 +19,20 @@ pub mod theme {
     pub const YELLOW: u32 = 0x003BD3F0;
     pub const BLUE: u32 = 0x00E08A2B;
     pub const HOVER: u32 = 0x002E3238;
+
+    // input fields, buttons, selection tints
+    pub const INPUT_BG: u32 = 0x001C1D20;
+    pub const FIELD_BORDER: u32 = 0x003A3F47;
+    pub const ACCENT_SOFT: u32 = 0x001F2B3A;
+    pub const ACCENT_HOVER: u32 = 0x00E39A3C;
+    pub const ACCENT_PRESSED: u32 = 0x00B87A2A;
+    pub const ACCENT_TEXT: u32 = 0x00121212;
+    pub const BTN_BG: u32 = 0x002A2D33;
+    pub const BTN_HOVER: u32 = 0x00323840;
+    pub const BTN_PRESSED: u32 = 0x00212529;
+    pub const BTN_BORDER: u32 = 0x00444B55;
+    pub const ROW_ALT: u32 = 0x0025282D;
+    pub const SCROLL_THUMB: u32 = 0x00525A64;
 }
 
 /// Format bytes as a human string ("1.4 GiB").
