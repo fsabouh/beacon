@@ -318,8 +318,6 @@ fn fix_pth(runtime: &Path) -> Result<(), String> {
     fs::write(&pth, out).map_err(|e| e.to_string())
 }
 
-fn stage_noop(_: &str) {}
-
 /// Download the Python embeddable runtime + bootstrap pip (first install only).
 fn ensure_runtime(layout: &Layout, stage: &dyn Fn(&str)) -> Result<(), String> {
     let runtime = layout.searxng_runtime();
@@ -471,8 +469,4 @@ pub fn repair_dependencies(layout: &Layout, stage: &dyn Fn(&str)) -> Result<Stri
     }
     install_dependencies(layout, stage)?;
     Ok("SearXNG dependencies are up to date.".into())
-}
-
-pub fn stage_silent(s: &str) {
-    stage_noop(s)
 }

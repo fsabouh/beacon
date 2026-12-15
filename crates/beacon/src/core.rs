@@ -1707,10 +1707,6 @@ pub fn spawned_ancestor(pid: u32) -> Option<u32> {
     found
 }
 
-pub fn is_internal_owner(pid: u32) -> bool {
-    spawned_ancestor(pid).is_some()
-}
-
 #[derive(Clone, Debug)]
 pub struct ServiceStatus {
     pub running: bool,
