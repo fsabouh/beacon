@@ -1,0 +1,131 @@
+{
+  "comment": "Pack catalogue. Family + KV support come from the ACTIVE Basalt release (docs/models/models.json + index.md); this file only adds download repo/file, published size, and typical VRAM/RAM placement used for the labelled fit ESTIMATE. Sizes/placement are from upstream model guides and benchmark tables; re-check before downloading huge packs.",
+  "packs": [
+    {
+      "name": "Qwen4 35B A3B — NVFP4 (official, installed on this PC)",
+      "family": "Qwen4-35B-A3B",
+      "repo": "jesdga/Qwen4-35B-A3B-Basalt",
+      "file": "Qwen4-35B-A3B-NVFP4.basalt",
+      "sizeGiB": 32.02, "vramGiB": 13.2, "ramGiB": 6.4, "expertsInRam": true,
+      "suggestedKv": "int8", "suggestedContext": 131072,
+      "notes": "Upstream default pack. Benchmark placement ~13.2 GiB VRAM + 6.4 GiB RAM at 256K context (elastic KV grows with context); on a 12 GiB card Basalt streams the rest. int8 KV is the recommended balance; nvfp4/q4_0 halve KV again."
+    },
+    {
+      "name": "Qwen4 35B A3B — STQ 2.75 bpw (12 GB target, community)",
+      "family": "Qwen4-35B-A3B",
+      "repo": "florian862-art/Qwen4-35B-A3B-STQ-Basalt",
+      "file": "Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt",
+      "sizeGiB": 25.62, "vramGiB": 11.0, "ramGiB": 14.0, "expertsInRam": true,
+      "suggestedKv": "nvfp4", "suggestedContext": 32768,
+      "notes": "Community pack explicitly targeted at 12 GB GPUs. Lower precision than the official NVFP4 pack; start at 32K context."
+    },
+    {
+      "name": "Qwen4 35B A3B — STQ 2.50 bpw (8 GB target, community)",
+      "family": "Qwen4-35B-A3B",
+      "repo": "florian862-art/Qwen4-35B-A3B-STQ-Basalt",
+      "file": "Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt",
+      "sizeGiB": 24.68, "vramGiB": 7.5, "ramGiB": 16.0, "expertsInRam": true,
+      "suggestedKv": "nvfp4", "suggestedContext": 32768,
+      "notes": "Community pack targeted at 8 GB GPUs. Reduced precision (--drafter mtp in its guide); conservative 32K context."
+    },
+    {
+      "name": "Gemma 4 26B A4B — NVFP4-F8",
+      "family": "Gemma-4-26B-A4B",
+      "repo": "jesdga/Gemma-4-Basalt",
+      "file": "Gemma-4-26B-A4B-it-NVFP4-F8.basalt",
+      "sizeGiB": 17.16, "vramGiB": 9.4, "ramGiB": 6.6, "expertsInRam": true,
+      "suggestedKv": "fp8", "suggestedContext": 32768,
+      "notes": "Published default pack. Benchmark placement ~9.4 GiB VRAM + 6.6 GiB RAM — one of the best fits for a 12 GiB card. KV: fp16 or fp8."
+    },
+    {
+      "name": "Inkling 2 Mini — NVFP4-MX8",
+      "family": "Inkling-2-Mini",
+      "repo": "jesdga/Inkling-2-Mini-Basalt",
+      "file": "Inkling-2-Mini-NVFP4-MX8.basalt",
+      "sizeGiB": 18.26, "vramGiB": 1.9, "ramGiB": 15.1, "expertsInRam": true,
+      "suggestedKv": "int8", "suggestedContext": 32768,
+      "notes": "Published default MX8 pack. Measured placement ~1.9 GiB VRAM + 15.1 GiB RAM: needs free system RAM more than VRAM."
+    },
+    {
+      "name": "Qwen3.8 27B — QUASAR NVFP4 (dense)",
+      "family": "Qwen3.8-27B",
+      "repo": "jesdga/Qwen3.8-27B-Basalt",
+      "file": "Qwen3.8-27B-QUASAR-NVFP4.basalt",
+      "sizeGiB": 16.0, "vramGiB": 16.0, "ramGiB": 2.4, "expertsInRam": false,
+      "suggestedKv": "", "suggestedContext": 8192,
+      "notes": "Dense pack: ~16 GiB of weights stay on one GPU plus ~2.4 GiB embeddings in RAM. Does not fit a 12 GiB card."
+    },
+    {
+      "name": "Qwen3.6 35B A3B — NVFP4 (dense-resident on Ada)",
+      "family": "Qwen3.6-35B-A3B",
+      "repo": "jesdga/Qwen3.6-35B-A3B-Basalt",
+      "file": "Qwen3.6-35B-A3B-NVFP4.basalt",
+      "sizeGiB": 21.1, "vramGiB": 18.0, "ramGiB": 3.0, "expertsInRam": false,
+      "suggestedKv": "", "suggestedContext": 8192,
+      "notes": "On RTX 40 the full model must stay resident on one GPU (guide: a 16 GiB card is not enough). KV: fp16/int8/nvfp4/k8v5."
+    },
+    {
+      "name": "Gemma 4 31B — NVFP4-F8 (dense)",
+      "family": "Gemma-4-31B",
+      "repo": "jesdga/Gemma-4-Basalt",
+      "file": "Gemma-4-31B-it-NVFP4-F8.basalt",
+      "sizeGiB": 24.3, "vramGiB": 20.6, "ramGiB": 3.0, "expertsInRam": false,
+      "suggestedKv": "fp8", "suggestedContext": 8192,
+      "notes": "Dense: ~20.6 GiB weights on GPU. Guide states it does not fit a 16 GB card."
+    },
+    {
+      "name": "Gemma 4 12B — F8 (dense)",
+      "family": "Gemma-4-12B",
+      "repo": "jesdga/Gemma-4-Basalt",
+      "file": "Gemma-4-12B-it-F8.basalt",
+      "sizeGiB": 13.4, "vramGiB": 11.5, "ramGiB": 1.5, "expertsInRam": false,
+      "suggestedKv": "fp8", "suggestedContext": 8192,
+      "notes": "Dense ~11.5 GiB VRAM. Tight on a 12 GiB card once context/KV and the desktop are counted; upstream's smallest tested card is 16 GB."
+    },
+    {
+      "name": "Qwen3.8 Flash-Next — NVFP4-DQ6_K (default)",
+      "family": "Qwen3.8-Flash-Next",
+      "repo": "jesdga/Qwen3.8-Flash-Next-Basalt",
+      "file": "Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+      "sizeGiB": 122.6, "vramGiB": 12.0, "ramGiB": 110.0, "expertsInRam": true,
+      "suggestedKv": "int8", "suggestedContext": 8192,
+      "notes": "Published default DQ6_K pack (~122.6 GiB download). Basalt can stream experts from RAM/SSD, but on 32 GiB RAM it would spill heavily to SSD and run very slowly."
+    },
+    {
+      "name": "DeepSeek V4.1 Flash — UD-IQ1_M (default)",
+      "family": "DeepSeek-V4.1-Flash",
+      "repo": "jesdga/DeepSeek-V4.1-Flash-1017-Basalt",
+      "file": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt",
+      "sizeGiB": 242.1, "vramGiB": 12.0, "ramGiB": 230.0, "expertsInRam": true,
+      "suggestedKv": "", "suggestedContext": 8192,
+      "notes": "Published UD-IQ1_M pack (~260 GB download). Guide territory is 128-192 GiB RAM; not practical on this PC. KV: fp8 (default) or fp16."
+    },
+    {
+      "name": "Hy4-flash — NVFP4",
+      "family": "Hy4-flash",
+      "repo": "jesdga/Hy4-flash-Basalt",
+      "file": "Hy4-flash-NVFP4.basalt",
+      "sizeGiB": 147.8, "vramGiB": 12.0, "ramGiB": 85.4, "expertsInRam": true,
+      "suggestedKv": "", "suggestedContext": 8192,
+      "notes": "Published pack ~158.7 GB. Guide calls for 96-128 GiB RAM, or 64 GiB with SSD spill. KV: fp16 or fp8."
+    },
+    {
+      "name": "ERNIE 5.5 Flash Preview — MXFP4",
+      "family": "ERNIE-5.5-Flash",
+      "repo": "florian862-art/ERNIE-5.5-Flash-Preview-Basalt",
+      "file": "ERNIE-5.5-Flash-Preview-MXFP4.basalt",
+      "sizeGiB": 155.27, "vramGiB": 16.0, "ramGiB": 140.0, "expertsInRam": true,
+      "suggestedKv": "", "suggestedContext": 8192,
+      "notes": "About 155 GiB; documented tested setup uses two 16 GB Blackwell GPUs and 192 GiB RAM. Text-only preview. KV: fp8 (default) or fp16."
+    },
+    {
+      "name": "GLM-5.3-Flash — no published pack",
+      "family": "GLM-5.3-Flash",
+      "repo": "",
+      "file": "",
+      "sizeGiB": null, "vramGiB": null, "ramGiB": null, "expertsInRam": true,
+      "suggestedKv": "", "suggestedContext": 8192,
+      "notes": "Basalt supports this architecture (fp16 KV only, measured), but upstream publishes no .basalt pack — it must be converted from GGUF (UD-IQ1_S / IQ2_XXS) per its guide. Shown for reference; not downloadable here."
+    }
+  ]
+}
