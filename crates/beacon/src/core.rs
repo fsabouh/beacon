@@ -1879,7 +1879,10 @@ pub fn searxng_secret(layout: &Layout) -> String {
 pub fn start_basalt(layout: &Layout, config_path: &Path) -> Result<u32, String> {
     let st = basalt_status();
     if st.running {
-        return Err(format!("Basalt is already running (PID {:?}). Stop it first.", st.pid));
+        return Err(format!(
+            "Basalt is already running on port {BASALT_PORT} (PID {}). Beacon will not start a second copy.",
+            st.pid.unwrap_or_default()
+        ));
     }
     let (prog, args, cwd) = basalt_command(layout, config_path)?;
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -1891,7 +1894,10 @@ pub fn start_basalt(layout: &Layout, config_path: &Path) -> Result<u32, String> 
 pub fn start_searxng(layout: &Layout) -> Result<u32, String> {
     let st = searxng_status();
     if st.running {
-        return Err(format!("SearXNG is already running (PID {:?}).", st.pid));
+        return Err(format!(
+            "SearXNG is already running on port {SEARXNG_PORT} (PID {}). Beacon will not start a second copy.",
+            st.pid.unwrap_or_default()
+        ));
     }
     let (prog, args, cwd, env) = searxng_command(layout)?;
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -1991,24 +1997,30 @@ pub fn tail_file(path: &Path, max_lines: usize) -> String {
 
 // ---------------------------------------------------------------- single instance
 
-static SINGLE_MUTEX: OnceLock<Mutex<Option<()>>> = OnceLock::new();
+/// Handle of the process-wide single-instance mutex, kept alive for the
+/// lifetime of the process (the value is the raw Win32 HANDLE).
+static SINGLE_INSTANCE_HANDLE: OnceLock<usize> = OnceLock::new();
 
 pub fn single_instance_guard() -> bool {
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::System::Threading::*;
     unsafe {
+        // One fixed name for every copy of Beacon, so no build, data folder
+        // or environment variable can start a second instance.
         let name = beacon_ui::ws("Beacon_Launcher_SingleInstance");
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        let err = get_last_error();
         if h.is_null() {
-            return true; // cannot check — assume single
+            // Fail closed: if we cannot create/open the mutex (for example
+            // ERROR_ACCESS_DENIED because the running copy has different
+            // privileges), refuse to start rather than risk a second instance.
+            return false;
         }
-        if get_last_error() == ERROR_ALREADY_EXISTS {
+        if err == ERROR_ALREADY_EXISTS {
             CloseHandle(h);
             return false;
         }
-        // The handle is intentionally never closed: it keeps the mutex
-        // alive for the whole process lifetime.
-        let _ = SINGLE_MUTEX.set(Mutex::new(Some(())));
+        let _ = SINGLE_INSTANCE_HANDLE.set(h as usize);
         true
     }
 }

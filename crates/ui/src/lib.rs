@@ -26,7 +26,9 @@ pub mod theme {
     pub const ACCENT_SOFT: u32 = 0x001F2B3A;
     pub const ACCENT_HOVER: u32 = 0x00E39A3C;
     pub const ACCENT_PRESSED: u32 = 0x00B87A2A;
-    pub const ACCENT_TEXT: u32 = 0x00121212;
+    // Text drawn on top of ACCENT (blue) fills: near-white reads cleanly and
+    // avoids the dark-on-blue antialias halo that looked like a shadow.
+    pub const ACCENT_TEXT: u32 = 0x00F2F6FA;
     pub const BTN_BG: u32 = 0x002A2D33;
     pub const BTN_HOVER: u32 = 0x00323840;
     pub const BTN_PRESSED: u32 = 0x00212529;

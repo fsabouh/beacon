@@ -93,7 +93,7 @@ unsafe fn show_tray_menu(hwnd: Hwnd, tc: &TrayCtx) {
         (3, "Open SearXNG UI", false),
         (4, "Launch Beacon at Windows startup", autostart_enabled()),
         (5, "Start minimized to tray", minimize),
-        (6, "Exit", false),
+        (6, "Exit Beacon (stops services)", false),
     ];
     for (i, (id, label, checked)) in items.iter().enumerate() {
         if i == 3 || i == 5 {
