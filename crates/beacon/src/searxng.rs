@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::core::*;
 
@@ -35,6 +34,20 @@ pub struct SearxVersion {
 impl SearxVersion {
     pub fn short(&self) -> String {
         self.commit.chars().take(7).collect()
+    }
+
+    /// SearXNG's own version string (see `searx/version.py`): commit date as
+    /// `YYYY.M.D` plus `+` and the 7-char commit hash, e.g. `2026.12.16+8394d4f`.
+    pub fn version(&self) -> String {
+        let short = self.short();
+        let date = self.date.get(..10).unwrap_or("");
+        let mut parts = date.split('-');
+        if let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) {
+            if let (Ok(m), Ok(d)) = (m.parse::<u32>(), d.parse::<u32>()) {
+                return format!("{y}.{m}.{d}+{short}");
+            }
+        }
+        short
     }
 }
 
@@ -58,26 +71,14 @@ pub fn is_installed(layout: &Layout) -> bool {
 /// Latest commit on the SearXNG default branch (GitHub API).
 pub fn fetch_latest_commit() -> Result<SearxVersion, String> {
     let url = format!("https://api.github.com/repos/{SEARXNG_REPO}/commits?per_page=1");
-    let out = run_cmd(
-        "curl.exe",
-        &[
-            "-sS", "--fail", "--max-time", "20", "-A", USER_AGENT,
-            "-H", "Accept: application/vnd.github+json", &url,
-        ],
-        None,
-    )
-    .map_err(|e| format!("Could not reach GitHub ({e}). Check the network and retry."))?;
-    if !out.status.success() {
-        let code = out.status.code().unwrap_or(0);
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let (code, text) = crate::http::get_json(&url, 20)
+        .map_err(|e| format!("Could not reach GitHub ({e}). Check the network and retry."))?;
+    if !(200..300).contains(&code) {
         return Err(match code {
-            22 if err.contains("403") => {
-                "GitHub rejected the request (403) — most likely an API rate limit. Wait a few minutes and check again.".to_string()
-            }
-            _ => format!("Could not reach GitHub ({err}). Check the network and retry."),
+            403 => "GitHub rejected the request (403) — most likely an API rate limit. Wait a few minutes and check again.".to_string(),
+            _ => format!("Could not reach GitHub (HTTP {code}). Check the network and retry."),
         });
     }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let v: Value = serde_json::from_str(&text).map_err(|_| "GitHub returned a malformed response.".to_string())?;
     let first = v.get(0).ok_or_else(|| "GitHub returned an empty commit list.".to_string())?;
     let commit = first.get("sha").and_then(|s| s.as_str()).unwrap_or("").to_string();
@@ -100,40 +101,28 @@ fn now_iso() -> String {
     format!("{secs}")
 }
 
-fn random_hex_64() -> String {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let mut hasher = Sha256::new();
-    hasher.update(format!("beacon-{nanos}-{}", std::process::id()).as_bytes());
-    let mut out = String::new();
-    for _ in 0..2 {
-        hasher.update(out.as_bytes());
-        let d = hasher.finalize_reset();
-        out = format!("{d:x}{out}");
-        out.truncate(64);
+fn random_hex_64() -> Result<String, String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    let mut buf = [0u8; 32];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(format!("BCryptGenRandom failed (NTSTATUS 0x{:08X})", status as u32));
     }
-    out
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Download `url` to `dest` (blocking). Resumes an existing `.part` file.
 pub fn download_blocking(url: &str, dest: &Path, stage: &dyn Fn(&str)) -> Result<(), String> {
-    let _ = fs::create_dir_all(dest.parent().unwrap_or(Path::new(".")));
-    let part = PathBuf::from(format!("{}.part", dest.to_string_lossy()));
-    let _ = fs::remove_file(&part);
-    stage(&format!("Downloading {} …", dest.file_name().unwrap_or_default().to_string_lossy()));
-    let part_s = long_path(&part);
-    let out = run_cmd(
-        "curl.exe",
-        &["-L", "-sS", "--fail", "--retry", "2", "--max-time", "600", "-A", USER_AGENT, "-o", part_s.as_str(), url],
-        None,
-    )
-    .map_err(|e| format!("Download failed ({e}). Check the network and retry."))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let _ = fs::remove_file(&part);
-        return Err(format!("Download failed for {url}: {err}"));
-    }
-    fs::rename(&part, dest).map_err(|e| format!("Could not finish download: {e}"))?;
-    Ok(())
+    crate::http::download_blocking(url, dest, stage)
 }
 
 /// Map an archive member name to a safe path under `dest`. Returns None for
@@ -258,7 +247,7 @@ fn ensure_settings(layout: &Layout, stage: &dyn Fn(&str)) -> Result<(), String> 
     let default_path = layout.searxng_app().join("searx").join("settings.yml");
     let text = fs::read_to_string(&default_path)
         .map_err(|e| format!("SearXNG default settings not found at {}: {e}", default_path.display()))?;
-    let secret = random_hex_64();
+    let secret = random_hex_64()?;
     let mut out = String::with_capacity(text.len());
     let mut replaced = false;
     let mut json_added = false;
@@ -450,6 +439,7 @@ pub fn install_or_update(
     install_dependencies(layout, stage)?;
 
     let record = json!({
+        "version": version.version(),
         "commit": version.commit,
         "date": version.date,
         "installed_at": now_iso(),
@@ -458,8 +448,8 @@ pub fn install_or_update(
     fs::write(&tmp, serde_json::to_string_pretty(&record).unwrap_or_default())
         .map_err(|e| format!("Cannot write version record: {e}"))?;
     fs::rename(&tmp, layout.searxng_version_file()).map_err(|e| e.to_string())?;
-    log_line(layout, &format!("SearXNG installed at commit {}", version.short()));
-    Ok(format!("SearXNG {} installed", version.short()))
+    log_line(layout, &format!("SearXNG {} installed", version.version()));
+    Ok(format!("SearXNG {} installed", version.version()))
 }
 
 /// Reinstall / update pip dependencies without touching the source tree.
@@ -470,3 +460,4 @@ pub fn repair_dependencies(layout: &Layout, stage: &dyn Fn(&str)) -> Result<Stri
     install_dependencies(layout, stage)?;
     Ok("SearXNG dependencies are up to date.".into())
 }
+

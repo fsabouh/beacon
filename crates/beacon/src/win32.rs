@@ -339,6 +339,83 @@ pub fn open_file_dialog(hwnd: Hwnd, title: &str, filter: &str) -> Option<String>
 
 static APP_ICON: AtomicUsize = AtomicUsize::new(0);
 
+/// Decode the largest image in `assets/beacon.ico` into egui `IconData` so
+/// eframe sets the same icon for the window/taskbar that the tray uses
+/// (without this eframe overwrites the window icon with its bundled egui logo).
+pub fn app_icon_data() -> eframe::egui::IconData {
+    static ICO_BYTES: &[u8] = include_bytes!("../../../assets/beacon.ico");
+    const FALLBACK: [u8; 16] = [0; 16];
+    let mut best: Option<(usize, usize, usize)> = None; // (width, off, size)
+    if ICO_BYTES.len() > 6 {
+        let count = u16::from_le_bytes([ICO_BYTES[4], ICO_BYTES[5]]) as usize;
+        for i in 0..count {
+            let e = 6 + i * 16;
+            if e + 16 > ICO_BYTES.len() {
+                break;
+            }
+            let w = if ICO_BYTES[e] == 0 { 256 } else { ICO_BYTES[e] as usize };
+            let size = u32::from_le_bytes([
+                ICO_BYTES[e + 8],
+                ICO_BYTES[e + 9],
+                ICO_BYTES[e + 10],
+                ICO_BYTES[e + 11],
+            ]) as usize;
+            let off = u32::from_le_bytes([
+                ICO_BYTES[e + 12],
+                ICO_BYTES[e + 13],
+                ICO_BYTES[e + 14],
+                ICO_BYTES[e + 15],
+            ]) as usize;
+            if off + size > ICO_BYTES.len() || size < 40 {
+                continue;
+            }
+            // Only uncompressed 32bpp BMP entries (skip PNG-in-ICO).
+            if ICO_BYTES[off..off + 4] == *b"\x89PNG" {
+                continue;
+            }
+            let bpp = u16::from_le_bytes([ICO_BYTES[off + 14], ICO_BYTES[off + 15]]);
+            if bpp != 32 {
+                continue;
+            }
+            if best.map_or(true, |(bw, _, _)| w > bw) {
+                best = Some((w, off, size));
+            }
+        }
+    }
+    if let Some((w, off, _size)) = best {
+        let d = &ICO_BYTES[off..];
+        let hdr = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize;
+        let wi = i32::from_le_bytes([d[4], d[5], d[6], d[7]]).unsigned_abs() as usize;
+        let hi_total = i32::from_le_bytes([d[8], d[9], d[10], d[11]]).unsigned_abs() as usize;
+        let hi = hi_total / 2;
+        if wi > 0 && hi > 0 && hdr + wi * hi * 4 <= d.len() {
+            let mut rgba = vec![0u8; wi * hi * 4];
+            for y in 0..hi {
+                // BMP rows are stored bottom-up.
+                let src = hdr + (hi - 1 - y) * wi * 4;
+                for x in 0..wi {
+                    let p = src + x * 4;
+                    let q = (y * wi + x) * 4;
+                    rgba[q] = d[p + 2];
+                    rgba[q + 1] = d[p + 1];
+                    rgba[q + 2] = d[p];
+                    rgba[q + 3] = d[p + 3];
+                }
+            }
+            return eframe::egui::IconData {
+                rgba,
+                width: wi as u32,
+                height: hi as u32,
+            };
+        }
+    }
+    eframe::egui::IconData {
+        rgba: FALLBACK.to_vec(),
+        width: 2,
+        height: 2,
+    }
+}
+
 pub fn app_icon() -> HICON {
     let cached = APP_ICON.load(Ordering::Relaxed);
     if cached != 0 {

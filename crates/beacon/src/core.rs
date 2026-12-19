@@ -159,45 +159,53 @@ fn rotate_launcher_log(p: &Path) {
 
 // ---------------------------------------------------------------- versions
 
-pub fn parse_version(tag: &str) -> Option<(u32, u32, u32)> {
-    // v0.3.12, 0.3.12, Basalt-RTX40-v0.3.12
-    let t = tag.to_lowercase();
-    let mut nums: Vec<u32> = Vec::new();
-    let mut cur = String::new();
-    for c in t.chars() {
-        if c.is_ascii_digit() {
-            cur.push(c);
-        } else {
-            if !cur.is_empty() {
-                nums.push(cur.parse().unwrap_or(0));
-                cur.clear();
-            }
-        }
+fn parse_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    if !cur.is_empty() {
-        nums.push(cur.parse().unwrap_or(0));
-    }
-    if nums.len() >= 3 {
-        Some((nums[0], nums[1], nums[2]))
-    } else {
-        None
-    }
+    s.parse().ok()
 }
 
+/// Parse a release tag into (major, minor, patch). Accepts the owner's
+/// `Basalt-RTX40-v1.2.3[-pre]`, legacy `v1.2.3[-pre]`, and plain `1.2.3`.
+/// Anything else is rejected instead of guessing numbers out of the name.
+pub fn parse_version(tag: &str) -> Option<(u32, u32, u32)> {
+    let normalized = normalize_tag(tag);
+    let rest = normalized
+        .strip_prefix('v')
+        .or_else(|| normalized.strip_prefix('V'))?;
+    // Drop an optional pre-release/build suffix ("-beta.1", "+build").
+    let core = rest.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parse_u32(parts.next()?)?;
+    let minor = parse_u32(parts.next()?)?;
+    let patch = parse_u32(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Canonical install/folder tag: `Basalt-RTX40-v0.3.12` -> `v0.3.12`;
+/// `0.3.12` -> `v0.3.12`.
 pub fn normalize_tag(tag: &str) -> String {
     let t = tag.trim();
+    if t.len() >= "Basalt-RTX40-".len()
+        && t[.."Basalt-RTX40-".len()].eq_ignore_ascii_case("Basalt-RTX40-")
+    {
+        let tail = &t["Basalt-RTX40-".len()..];
+        return if tail.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            format!("v{tail}")
+        } else {
+            tail.to_string()
+        };
+    }
     if t.starts_with('v') || t.starts_with('V') {
         t.to_string()
-    } else if let Some(idx) = t.rfind('-') {
-        // Basalt-RTX40-v0.3.12 -> v0.3.12
-        let tail = &t[idx + 1..];
-        if tail.starts_with('v') || tail.starts_with('V') {
-            tail.to_string()
-        } else {
-            t.to_string()
-        }
-    } else {
+    } else if t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
         format!("v{t}")
+    } else {
+        t.to_string()
     }
 }
 
@@ -499,8 +507,8 @@ fn vec_str(list: &[&str]) -> Vec<String> {
 
 pub fn kv_fallback() -> HashMap<String, Vec<String>> {
     let mut m: HashMap<String, Vec<String>> = HashMap::new();
-    m.insert("Qwen3.8-Flash-Next".into(), vec_str(&["fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "turbo3"]));
-    m.insert("Qwen4-35B-A3B".into(), vec_str(&["fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "turbo3"]));
+    m.insert("Qwen3.8-Flash-Next".into(), vec_str(&["fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5"]));
+    m.insert("Qwen4-35B-A3B".into(), vec_str(&["fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5"]));
     m.insert("DeepSeek-V4.1-Flash".into(), vec_str(&["fp8", "fp16"]));
     m.insert("Qwen3.8-27B".into(), vec_str(&["fp16", "int8", "nvfp4", "k8v5"]));
     m.insert("Qwen3.6-35B-A3B".into(), vec_str(&["fp16", "int8", "nvfp4", "k8v5"]));
@@ -523,7 +531,6 @@ pub fn kv_info() -> Vec<(&'static str, &'static str)> {
         ("q4_0", "q4_0 — 4-bit after rotation, similar savings to nvfp4. Good experiment when VRAM is tight."),
         ("k8v4", "k8v4 — K int8 + V 4-bit (~77% of int8 bytes). Small savings; works with --kv-resident streaming."),
         ("k8v5", "k8v5 — rotated K8/V5 (~45% of fp16). Experimental; stays on one card, refuses --kv-resident."),
-        ("turbo3", "turbo3 — rotated ~3.125-bit, smallest (~400 B/cell on Qwen4). Experimental; maximal context per GiB, most precision risk."),
     ]
 }
 
@@ -1403,7 +1410,11 @@ fn home_dir() -> Option<PathBuf> {
 pub fn pi_served_model(timeout: Duration) -> Option<(String, u64)> {
     let body = http_get_text(&format!("http://127.0.0.1:{BASALT_PORT}/v1/models"), timeout)?;
     let data: Value = serde_json::from_str(&body).ok()?;
-    let arr = data.get("data").and_then(|d| d.as_array())?;
+    let arr = data
+        .get("data")
+        .or_else(|| data.get("models"))
+        .and_then(|d| d.as_array())?;
+    let mut fallback: Option<(String, u64)> = None;
     for m in arr {
         if let Some(id) = m.get("id").and_then(|i| i.as_str()) {
             let ctx = m
@@ -1411,18 +1422,347 @@ pub fn pi_served_model(timeout: Duration) -> Option<(String, u64)> {
                 .and_then(|v| v.as_u64())
                 .or_else(|| m.get("meta").and_then(|meta| meta.get("n_ctx")).and_then(|v| v.as_u64()))
                 .unwrap_or(0);
-            return Some((id.to_string(), ctx));
+            // While the engine is still loading, the entry can be listed
+            // without a context window. Keep looking; a later entry (or a
+            // later poll) may carry the real value.
+            if ctx > 0 {
+                return Some((id.to_string(), ctx));
+            }
+            if fallback.is_none() {
+                fallback = Some((id.to_string(), 0));
+            }
+        }
+    }
+    fallback
+}
+
+/// Poll `/v1/models` until the engine reports a context window for the model
+/// it is serving. Basalt binds its port seconds before the weights are loaded,
+/// so a single immediate query returns no context — that is exactly how Pi
+/// ended up keeping a stale `contextWindow`.
+///
+/// Returns the served `(id, context)`; `context` may still be `0` when the
+/// timeout expires with the model listed but never reporting a size.
+/// `None` means the endpoint never answered.
+pub fn wait_for_served_model(timeout: Duration) -> Option<(String, u64)> {
+    let start = std::time::Instant::now();
+    let mut last: Option<(String, u64)> = None;
+    loop {
+        if let Some((id, ctx)) = pi_served_model(Duration::from_secs(5)) {
+            if ctx > 0 {
+                return Some((id, ctx));
+            }
+            last = Some((id, ctx));
+        }
+        if start.elapsed() >= timeout {
+            return last;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+// ---------------------------------------------------------------- served model info
+
+/// Live snapshot of what Basalt is serving right now, merged from
+/// `/v1/models`, `/props` and `/health`. Drives the "Served model" card and
+/// the Pi context sync.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ServedModel {
+    /// Model id exposed to clients (`/v1/models` → `id`).
+    pub id: String,
+    /// Model alias reported by `/props`.
+    pub alias: String,
+    /// Model file basename (``Qwen4-35B-A3B-NVFP4.basalt``).
+    pub file: String,
+    /// Full model path, when the engine reports one.
+    pub path: String,
+    /// Quantisation label parsed from the file name (``NVFP4``, ``STQ`` …).
+    pub quant: String,
+    /// Context window the engine actually serves (``n_ctx``).
+    pub context: u64,
+    /// Largest context this build/model allows (`/health` → `max_context`).
+    pub max_context: u64,
+    /// KV-cache format in use.
+    pub kv: String,
+    /// Concurrent slots.
+    pub slots: u64,
+    /// GPU count.
+    pub gpus: u64,
+    /// Weights loaded and ready.
+    pub loaded: bool,
+    /// Still loading weights.
+    pub loading: bool,
+    /// Model is asleep (unloaded from VRAM, instant wake).
+    pub asleep: bool,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<i64>,
+    /// Default reasoning effort and the efforts the model supports.
+    pub reasoning_default: String,
+    pub reasoning_efforts: Vec<String>,
+    /// Engine build string from `/props`.
+    pub engine: String,
+}
+
+/// Best-effort quantisation label from a Basalt model file name:
+/// `Qwen4-35B-A3B-NVFP4.basalt` → `NVFP4`, `…-STQ-2.750bpw-12GB.basalt` → `STQ 2.750bpw`.
+pub fn quant_from_model_file(name: &str) -> String {
+    const KNOWN: [&str; 18] = [
+        "nvfp4", "mxfp4", "fp16", "fp8", "bf16", "int8", "int4", "iq4_xs", "iq4_nl",
+        "iq3_xs", "q8_0", "q6_k", "q5_k", "q4_k", "q4_0", "awq", "gptq", "stq",
+    ];
+    let stem = Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parts: Vec<&str> = stem
+        .split(|c| c == '-' || c == '_' || c == ' ')
+        .filter(|p| !p.is_empty())
+        .collect();
+    for (i, part) in parts.iter().enumerate() {
+        let low = part.to_lowercase();
+        if KNOWN.contains(&low.as_str()) {
+            // STQ files carry their bits-per-weight in the next token.
+            if let Some(next) = parts.get(i + 1) {
+                if next.to_lowercase().ends_with("bpw") {
+                    return format!("{} {}", part.to_uppercase(), next);
+                }
+            }
+            return part.to_uppercase();
+        }
+    }
+    String::new()
+}
+
+/// Merge `/v1/models`, `/props` and `/health` into one snapshot.
+/// `None` when the engine does not answer `/v1/models` at all.
+pub fn served_model(timeout: Duration) -> Option<ServedModel> {
+    let base = format!("http://127.0.0.1:{BASALT_PORT}");
+    let body = http_get_text(&format!("{base}/v1/models"), timeout)?;
+    let data: Value = serde_json::from_str(&body).ok()?;
+    let arr = data
+        .get("data")
+        .or_else(|| data.get("models"))
+        .and_then(|d| d.as_array())?;
+    let entry = arr.first()?;
+
+    let mut m = ServedModel {
+        id: entry.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        loaded: entry
+            .get("status")
+            .and_then(|s| s.get("value"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("loaded"))
+            .unwrap_or(false),
+        asleep: entry.get("asleep").and_then(|v| v.as_bool()).unwrap_or(false),
+        ..Default::default()
+    };
+    m.context = entry
+        .get("context_length")
+        .and_then(|v| v.as_u64())
+        .or_else(|| entry.get("meta").and_then(|meta| meta.get("n_ctx")).and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    if let Some(b) = entry.get("basalt") {
+        m.kv = b.get("kv").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        m.slots = b.get("slots").and_then(|v| v.as_u64()).unwrap_or(0);
+        m.gpus = b.get("gpus").and_then(|v| v.as_u64()).unwrap_or(0);
+    }
+    if m.kv.is_empty() {
+        m.kv = entry
+            .get("kv")
+            .and_then(|k| k.get("default"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+    }
+    if let Some(r) = entry.get("reasoning") {
+        m.reasoning_default = r.get("default_effort").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        m.reasoning_efforts = r
+            .get("supported_efforts")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+    }
+
+    // /props — model path, alias, sampling defaults, engine build.
+    let props = http_get_text(&format!("{base}/props"), timeout)
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if let Some(p) = props.as_ref().and_then(|p| p.as_object()) {
+        if let Some(path) = p.get("model_path").and_then(|v| v.as_str()) {
+            m.path = path.to_string();
+            m.file = Path::new(path)
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        if let Some(a) = p.get("model_alias").and_then(|v| v.as_str()) {
+            m.alias = a.to_string();
+        }
+        if m.context == 0 {
+            m.context = p
+                .get("default_generation_settings")
+                .and_then(|g| g.get("n_ctx"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+        }
+        if m.slots == 0 {
+            m.slots = p.get("total_slots").and_then(|v| v.as_u64()).unwrap_or(0);
+        }
+        if p.get("is_sleeping").and_then(|v| v.as_bool()).unwrap_or(false) {
+            m.asleep = true;
+        }
+        if let Some(params) = p
+            .get("default_generation_settings")
+            .and_then(|g| g.get("params"))
+        {
+            m.temperature = params.get("temperature").and_then(|v| v.as_f64());
+            m.top_p = params.get("top_p").and_then(|v| v.as_f64());
+            m.top_k = params.get("top_k").and_then(|v| v.as_i64());
+        }
+        if let Some(b) = p.get("build_info").and_then(|v| v.as_str()) {
+            m.engine = b.to_string();
+        }
+    }
+
+    // /health — max context, loading flag.
+    if let Some(h) = http_get_text(&format!("{base}/health"), timeout).and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        m.max_context = h.get("max_context").and_then(|v| v.as_u64()).unwrap_or(0);
+        if m.context == 0 {
+            m.context = m.max_context;
+        }
+        if h.get("loading").and_then(|v| v.as_bool()).unwrap_or(false) {
+            m.loading = true;
+        }
+        if h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false) {
+            m.loaded = true;
+        }
+        if let Some(model) = h.get("model").and_then(|v| v.as_str()) {
+            if m.id.is_empty() {
+                m.id = model.to_string();
+            }
+        }
+    }
+    if m.alias.is_empty() {
+        m.alias = m.id.clone();
+    }
+    if m.quant.is_empty() {
+        m.quant = quant_from_model_file(&m.file);
+    }
+    Some(m)
+}
+
+// ---------------------------------------------------------------- active launch
+
+/// The preset the user last launched from Beacon. Lets the UI name the running
+/// preset even when Beacon was restarted (or attached to the server) between
+/// the launch and now.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ActiveLaunch {
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub context: u64,
+    #[serde(default)]
+    pub kv: String,
+}
+
+pub fn active_launch_path(layout: &Layout) -> PathBuf {
+    layout.state_dir().join("active-launch.json")
+}
+
+pub fn save_active_launch(layout: &Layout, rec: &ActiveLaunch) {
+    let _ = fs::create_dir_all(layout.state_dir());
+    if let Ok(text) = serde_json::to_string_pretty(rec) {
+        let _ = fs::write(active_launch_path(layout), text);
+    }
+}
+
+pub fn load_active_launch(layout: &Layout) -> Option<ActiveLaunch> {
+    let text = fs::read_to_string(active_launch_path(layout)).ok()?;
+    serde_json::from_str::<ActiveLaunch>(text.trim_start_matches('\u{feff}')).ok()
+}
+
+/// Name of the preset that produced the running model, or `None` when the
+/// server was started from something Beacon does not know about.
+pub fn match_active_preset(layout: &Layout, presets: &[Preset], served: &ServedModel) -> Option<String> {
+    let file_matches = |a: &str, b: &str| {
+        !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
+    };
+    let rec = load_active_launch(layout).filter(|r| !r.preset.is_empty());
+    let rec_file_ok = rec
+        .as_ref()
+        .map(|r| r.model.is_empty() || file_matches(&r.model, &served.file))
+        .unwrap_or(false);
+    // 1) The launch record Beacon wrote when the user hit Launch, when the
+    //    context matches what the engine serves.
+    if let Some(r) = rec.as_ref() {
+        if rec_file_ok && (r.context == 0 || served.context == 0 || r.context == served.context) {
+            return Some(r.preset.clone());
+        }
+    }
+    // 2) Match the served model file and context against the presets.
+    if !served.file.is_empty() && served.context > 0 {
+        for p in presets {
+            let Some(pm) = p.model.as_deref() else { continue };
+            let pfile = Path::new(pm)
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| pm.to_string());
+            if file_matches(&pfile, &served.file)
+                && p.max_context.map(|c| c as u64) == Some(served.context)
+            {
+                return Some(p.name.clone());
+            }
+        }
+    }
+    // 3) Same model file as the last launch but a different context: the
+    //    engine clamped it (fit-max-tokens, KV budget) — it is still that
+    //    preset.
+    if rec_file_ok {
+        if let Some(r) = rec {
+            return Some(r.preset);
         }
     }
     None
 }
 
+/// Context the model would get from a generated launch config, used as a
+/// fallback when the engine never reports a context window.
+pub fn config_context_hint(config_path: &Path) -> Option<u64> {
+    let text = fs::read_to_string(config_path).ok()?;
+    let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    data.get("models")
+        .and_then(|m| m.as_array())
+        .and_then(|a| a.first())
+        .and_then(|m| m.get("max-context"))
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0)
+}
+
 fn backup_once(path: &Path) {
     if path.exists() {
         let bak = path.with_extension(format!("{}bak", path.extension().map(|e| format!("{}.", e.to_string_lossy())).unwrap_or_default()));
-        if !bak.exists() {
-            let _ = fs::copy(path, &bak);
-        }
+        // Overwrite each time so the backup is the version just before this write.
+        let _ = fs::copy(path, &bak);
+    }
+}
+
+/// Returns `None` when the file does not exist. Any read, parse or shape error
+/// is returned instead of being treated as an empty file, so callers never
+/// overwrite a file they failed to understand.
+fn read_json_object(path: &Path) -> Result<Option<Map<String, Value>>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+    match value {
+        Value::Object(m) => Ok(Some(m)),
+        _ => Err(format!("{} is not a JSON object", path.display())),
     }
 }
 
@@ -1446,22 +1786,15 @@ pub fn sync_pi_config(
             None => return "Pi sync skipped: no Pi agent directory found (~/.pi/agent).".into(),
         },
     };
-    let context_window = if context_window == 0 { 8192 } else { context_window };
-    let max_tokens = (context_window / 4).clamp(4096, 32768);
+    let reported_context = if context_window == 0 { None } else { Some(context_window) };
+    let max_tokens_for = |ctx: u64| (ctx / 4).clamp(1, 32768).min(ctx);
 
     let models_path = agent.join("models.json");
-    let mut data: Value = if models_path.exists() {
-        fs::read_to_string(&models_path)
-            .ok()
-            .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or(Value::Object(Map::new()))
-    } else {
-        Value::Object(Map::new())
+    let mut models_obj = match read_json_object(&models_path) {
+        Ok(m) => m.unwrap_or_default(),
+        Err(e) => return format!("Pi sync failed: {e}"),
     };
-    if !data.is_object() {
-        data = Value::Object(Map::new());
-    }
-    let providers = data
+    let mut providers = models_obj
         .get("providers")
         .and_then(|p| p.as_object())
         .cloned()
@@ -1477,24 +1810,21 @@ pub fn sync_pi_config(
         .cloned()
         .unwrap_or_default();
 
-    let entry = json!({
-        "id": model_id,
-        "name": display_name,
-        "contextWindow": context_window,
-        "maxTokens": max_tokens,
-        "reasoning": true,
-    });
     let mut replaced = false;
     for m in models.iter_mut() {
         if m.get("id").and_then(|i| i.as_str()) == Some(model_id) {
             let mut merged = m.clone();
-            if let (Some(obj), Some(e)) = (merged.as_object_mut(), entry.as_object()) {
-                for (k, v) in e {
-                    // Respect a user-renamed entry: keep its name.
-                    if k == "name" && obj.get("name").and_then(|n| n.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
-                        continue;
-                    }
-                    obj.insert(k.clone(), v.clone());
+            if let Some(obj) = merged.as_object_mut() {
+                obj.insert("id".into(), json!(model_id));
+                // Respect a user-renamed entry: keep its name.
+                if !obj.get("name").and_then(|n| n.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+                    obj.insert("name".into(), json!(display_name));
+                }
+                obj.insert("reasoning".into(), json!(true));
+                // Unknown context from the server must not overwrite a known value.
+                if let Some(ctx) = reported_context {
+                    obj.insert("contextWindow".into(), json!(ctx));
+                    obj.insert("maxTokens".into(), json!(max_tokens_for(ctx)));
                 }
             }
             *m = merged;
@@ -1502,13 +1832,21 @@ pub fn sync_pi_config(
             break;
         }
     }
+    let effective_ctx = reported_context.unwrap_or(8192);
     if !replaced {
-        models.push(entry);
+        let ctx = effective_ctx;
+        models.push(json!({
+            "id": model_id,
+            "name": display_name,
+            "contextWindow": ctx,
+            "maxTokens": max_tokens_for(ctx),
+            "reasoning": true,
+        }));
     }
     prov.insert("models".into(), Value::Array(models));
-    if let Some(obj) = data.as_object_mut() {
-        obj.insert("providers".into(), Value::Object(providers));
-    }
+    providers.insert("basalt".into(), Value::Object(prov));
+    models_obj.insert("providers".into(), Value::Object(providers));
+    let data = Value::Object(models_obj);
     backup_once(&models_path);
     if let Err(e) = write_json_atomic(&models_path, &data) {
         return format!("Pi sync failed writing models.json: {e}");
@@ -1517,53 +1855,57 @@ pub fn sync_pi_config(
     let mut note = String::new();
     if set_default {
         let settings_path = agent.join("settings.json");
-        let mut settings: Value = if settings_path.exists() {
-            fs::read_to_string(&settings_path)
-                .ok()
-                .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
-                .unwrap_or(Value::Object(Map::new()))
-        } else {
-            Value::Object(Map::new())
+        let mut settings_obj = match read_json_object(&settings_path) {
+            Ok(m) => m.unwrap_or_default(),
+            Err(e) => return format!("Pi models.json synced, but {e}"),
         };
-        if !settings.is_object() {
-            settings = Value::Object(Map::new());
+        // Only fill in a default when the user has none; never overwrite it.
+        let has_provider = settings_obj.get("defaultProvider").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+        let has_model = settings_obj.get("defaultModel").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+        if !has_provider && !has_model {
+            settings_obj.insert("defaultProvider".into(), json!("basalt"));
+            settings_obj.insert("defaultModel".into(), json!(model_id));
+            backup_once(&settings_path);
+            if let Err(e) = write_json_atomic(&settings_path, &Value::Object(settings_obj)) {
+                return format!("Pi models.json synced, but settings.json write failed: {e}");
+            }
+            note = ", default model set".into();
         }
-        if let Some(obj) = settings.as_object_mut() {
-            obj.insert("defaultProvider".into(), json!("basalt"));
-            obj.insert("defaultModel".into(), json!(model_id));
-        }
-        backup_once(&settings_path);
-        if let Err(e) = write_json_atomic(&settings_path, &settings) {
-            return format!("Pi models.json synced, but settings.json write failed: {e}");
-        }
-        note = ", default model set".into();
     }
     let action = if replaced { "updated" } else { "added" };
     format!(
-        "Pi config synced: {model_id} {action} (context {context_window}{note}). Open /model in Pi — or start a new session — to pick it up."
+        "Pi config synced: {model_id} {action} (context {effective_ctx}{note}). Open /model in Pi — or start a new session — to pick it up."
     )
+}
+
+/// Context window currently written for `model_id` in Pi's `models.json`
+/// (the `basalt` provider). Used by the UI to show whether Pi is in sync with
+/// what the engine actually serves.
+pub fn pi_model_context(agent_dir: Option<&Path>, model_id: &str) -> Option<u64> {
+    let agent = match agent_dir {
+        Some(d) => d.to_path_buf(),
+        None => pi_agent_dir()?,
+    };
+    let obj = read_json_object(&agent.join("models.json")).ok()??;
+    let models = obj
+        .get("providers")?
+        .get("basalt")?
+        .get("models")?
+        .as_array()?;
+    for m in models {
+        if m.get("id").and_then(|i| i.as_str()) == Some(model_id) {
+            return m.get("contextWindow").and_then(|v| v.as_u64());
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------- HTTP (plain)
 
 pub fn http_get_text(url: &str, timeout: Duration) -> Option<String> {
-    // Uses curl.exe (present on every Win10+). Keeps the app dependency-free.
-    let out = run_cmd(
-        "curl.exe",
-        &[
-            "-sS",
-            "--fail",
-            "--max-time",
-            &timeout.as_secs().max(1).to_string(),
-            "-A",
-            USER_AGENT,
-            url,
-        ],
-        None,
-    )
-    .ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let (code, body) = crate::http::get_text(url, timeout.as_secs().max(1)).ok()?;
+    if (200..300).contains(&code) {
+        Some(body)
     } else {
         None
     }
@@ -1671,20 +2013,28 @@ pub fn process_image(pid: u32) -> String {
         .unwrap_or_default()
 }
 
-static SPAWN_REGISTRY: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+static SPAWN_REGISTRY: OnceLock<Mutex<HashMap<u32, String>>> = OnceLock::new();
 
-fn spawn_registry() -> &'static Mutex<HashSet<u32>> {
-    SPAWN_REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
+fn spawn_registry() -> &'static Mutex<HashMap<u32, String>> {
+    SPAWN_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn register_spawn(pid: u32) {
+pub fn register_spawn(pid: u32, image: &str) {
     if let Ok(mut g) = spawn_registry().lock() {
-        g.insert(pid);
+        g.insert(pid, image.to_string());
     }
 }
 
 pub fn spawned_pids() -> HashSet<u32> {
-    spawn_registry().lock().map(|g| g.clone()).unwrap_or_default()
+    spawn_registry()
+        .lock()
+        .map(|g| g.keys().copied().collect())
+        .unwrap_or_default()
+}
+
+/// Image name recorded when Beacon spawned `pid` (None if not a Beacon spawn).
+pub fn spawned_image(pid: u32) -> Option<String> {
+    spawn_registry().lock().ok().and_then(|g| g.get(&pid).cloned())
 }
 
 /// Highest ancestor of `pid` (including itself) that Beacon spawned.
@@ -1860,8 +2210,8 @@ pub fn searxng_command(layout: &Layout) -> Result<(String, Vec<String>, PathBuf,
     ))
 }
 
-/// The instance secret: read from settings.yml when present, otherwise a
-/// stable value derived from the machine so the file is self-contained.
+/// The instance secret from settings.yml (empty when the key is missing;
+/// `ensure_settings` always writes one).
 pub fn searxng_secret(layout: &Layout) -> String {
     if let Ok(text) = fs::read_to_string(layout.searxng_settings()) {
         for line in text.lines() {
@@ -1887,7 +2237,7 @@ pub fn start_basalt(layout: &Layout, config_path: &Path) -> Result<u32, String> 
     let (prog, args, cwd) = basalt_command(layout, config_path)?;
     let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let pid = spawn_no_window(&prog, &args_ref, &cwd, &layout.basalt_log(), None, &[])?;
-    register_spawn(pid);
+    register_spawn(pid, "basalt.exe");
     Ok(pid)
 }
 
@@ -1910,7 +2260,7 @@ pub fn start_searxng(layout: &Layout) -> Result<u32, String> {
         Some(&layout.searxng_err_log()),
         &env_ref,
     )?;
-    register_spawn(pid);
+    register_spawn(pid, "python.exe");
     Ok(pid)
 }
 
@@ -2027,4 +2377,160 @@ pub fn single_instance_guard() -> bool {
 
 fn get_last_error() -> u32 {
     unsafe { windows_sys::Win32::Foundation::GetLastError() }
+}
+#[cfg(test)]
+mod pi_sync_tests {
+    use super::*;
+
+    fn temp_agent_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "beacon-pi-test-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn model_entry_written_and_existing_data_kept() {
+        let dir = temp_agent_dir("merge");
+        fs::write(
+            dir.join("models.json"),
+            r#"{"providers":{"other":{"models":[{"id":"o1"}]},"basalt":{"models":[{"id":"m1","name":"Mine","contextWindow":128000,"maxTokens":8000}]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"defaultProvider":"deepseek","defaultModel":"chat","theme":"dark"}"#,
+        )
+        .unwrap();
+
+        // Unknown context must not shrink the existing entry; default must stay.
+        let msg = sync_pi_config("m1", "m1", 0, Some(&dir), true);
+        assert!(msg.contains("updated"), "{msg}");
+        let models: Value = serde_json::from_str(&fs::read_to_string(dir.join("models.json")).unwrap()).unwrap();
+        assert_eq!(models["providers"]["other"]["models"][0]["id"], "o1");
+        let m1 = &models["providers"]["basalt"]["models"][0];
+        assert_eq!(m1["name"], "Mine");
+        assert_eq!(m1["contextWindow"], 128000);
+        assert_eq!(m1["maxTokens"], 8000);
+        let settings: Value = serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["defaultProvider"], "deepseek");
+        assert_eq!(settings["defaultModel"], "chat");
+        assert_eq!(settings["theme"], "dark");
+
+        // A new model is added with a valid maxTokens and first-run default.
+        let msg = sync_pi_config("m2", "m2", 100000, Some(&dir), true);
+        assert!(msg.contains("added"), "{msg}");
+        let models: Value = serde_json::from_str(&fs::read_to_string(dir.join("models.json")).unwrap()).unwrap();
+        let m2 = &models["providers"]["basalt"]["models"][1];
+        assert_eq!(m2["id"], "m2");
+        assert_eq!(m2["contextWindow"], 100000);
+        assert_eq!(m2["maxTokens"], 25000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_default_is_filled_only_when_unset() {
+        let dir = temp_agent_dir("default");
+        let msg = sync_pi_config("m1", "m1", 32768, Some(&dir), true);
+        assert!(msg.contains("default model set"), "{msg}");
+        let settings: Value = serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["defaultProvider"], "basalt");
+        assert_eq!(settings["defaultModel"], "m1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_files_are_not_overwritten() {
+        let dir = temp_agent_dir("bad");
+        let bad_models = "{ not json";
+        fs::write(dir.join("models.json"), bad_models).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"defaultProvider":"deepseek","defaultModel":"chat"}"#).unwrap();
+        let msg = sync_pi_config("m1", "m1", 32768, Some(&dir), true);
+        assert!(msg.contains("Pi sync failed"), "{msg}");
+        assert_eq!(fs::read_to_string(dir.join("models.json")).unwrap(), bad_models);
+
+        fs::write(dir.join("models.json"), r#"{"providers":{}}"#).unwrap();
+        let bad_settings = "{ broken";
+        fs::write(dir.join("settings.json"), bad_settings).unwrap();
+        let msg = sync_pi_config("m1", "m1", 32768, Some(&dir), true);
+        assert!(msg.contains("invalid JSON"), "{msg}");
+        assert_eq!(fs::read_to_string(dir.join("settings.json")).unwrap(), bad_settings);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_tag_adds_v_after_prefix() {
+        assert_eq!(normalize_tag("Basalt-RTX40-0.3.12"), "v0.3.12");
+        assert_eq!(parse_version("Basalt-RTX40-0.3.12"), Some((0, 3, 12)));
+    }
+
+    #[test]
+    fn quant_is_read_from_the_model_file_name() {
+        assert_eq!(quant_from_model_file("Qwen4-35B-A3B-NVFP4.basalt"), "NVFP4");
+        assert_eq!(quant_from_model_file("Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt"), "STQ 2.750bpw");
+        assert_eq!(quant_from_model_file("Gemma-4-26B-A4B-it-NVFP4-F8.basalt"), "NVFP4");
+        assert_eq!(quant_from_model_file("Inkling-2-Mini-NVFP4-MX8.basalt"), "NVFP4");
+        assert_eq!(quant_from_model_file("mystery-model.basalt"), "");
+    }
+
+    #[test]
+    fn pi_model_context_reads_the_written_entry() {
+        let dir = temp_agent_dir("pi-ctx");
+        sync_pi_config("Qwen4-35B-A3B", "Qwen4-35B-A3B", 262144, Some(&dir), false);
+        assert_eq!(pi_model_context(Some(&dir), "Qwen4-35B-A3B"), Some(262144));
+        assert_eq!(pi_model_context(Some(&dir), "not-there"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_preset_matches_served_model_and_context() {
+        let dir = temp_agent_dir("preset-match");
+        let layout = Layout {
+            basalt_root: dir.clone(),
+            searxng_root: dir.join("searxng"),
+            app_root: dir.clone(),
+        };
+        let presets = vec![
+            Preset { name: "Eco 128K".into(), model: Some("Qwen4-35B-A3B-NVFP4.basalt".into()), max_context: Some(131072), ..Default::default() },
+            Preset { name: "Eco 256K".into(), model: Some("Qwen4-35B-A3B-NVFP4.basalt".into()), max_context: Some(262144), ..Default::default() },
+        ];
+        let served = ServedModel {
+            id: "Qwen4-35B-A3B".into(),
+            file: "Qwen4-35B-A3B-NVFP4.basalt".into(),
+            context: 262144,
+            ..Default::default()
+        };
+        // No launch record: match by model file + context.
+        assert_eq!(match_active_preset(&layout, &presets, &served).as_deref(), Some("Eco 256K"));
+        // A launch record for the 256K preset wins and names the preset even
+        // when the engine clamps the context.
+        save_active_launch(
+            &layout,
+            &ActiveLaunch {
+                preset: "Eco 256K".into(),
+                model: "Qwen4-35B-A3B-NVFP4.basalt".into(),
+                context: 262144,
+                kv: "int8".into(),
+            },
+        );
+        let clamped = ServedModel { context: 196608, ..served.clone() };
+        assert_eq!(match_active_preset(&layout, &presets, &clamped).as_deref(), Some("Eco 256K"));
+        // A stale record (other model) falls back to preset matching; an
+        // unknown model yields no preset at all.
+        let other = ServedModel {
+            id: "Other".into(),
+            file: "Other-model.basalt".into(),
+            context: 32768,
+            ..Default::default()
+        };
+        assert_eq!(match_active_preset(&layout, &presets, &other), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

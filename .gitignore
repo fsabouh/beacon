@@ -2,3 +2,8 @@ target/
 *.ps1
 *.png
 !assets/*.png
+__pycache__/
+
+# Local notes (server addresses, keys, per-machine setup) — never published.
+CODING-AGENTS.md
+REMOTE-ACCESS.md

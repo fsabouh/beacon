@@ -54,40 +54,15 @@ impl UpstreamRelease {
 
 pub fn fetch_latest_release() -> Result<UpstreamRelease, String> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    let out = run_cmd(
-        "curl.exe",
-        &[
-            "-sS",
-            "--fail",
-            "--max-time",
-            "20",
-            "-A",
-            USER_AGENT,
-            "-H",
-            "Accept: application/vnd.github+json",
-            &url,
-        ],
-        None,
-    )
-    .map_err(|e| format!("Could not reach GitHub ({e}). Check the network and retry."))?;
-    if !out.status.success() {
-        let code = out.status.code().unwrap_or(0);
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        // curl exit 22 = HTTP error; parse the code from stderr if present.
+    let (code, text) = crate::http::get_json(&url, 20)
+        .map_err(|e| format!("Could not reach GitHub ({e}). Check the network and retry."))?;
+    if !(200..300).contains(&code) {
         return Err(match code {
-            22 => {
-                if err.contains("403") {
-                    "GitHub rejected the request (403) — most likely an API rate limit. Wait a few minutes and check again.".to_string()
-                } else if err.contains("404") {
-                    "No 'latest' release found on GitHub yet (404). The upstream repo may not have published any releases.".to_string()
-                } else {
-                    format!("GitHub API returned an HTTP error ({err}).")
-                }
-            }
-            _ => format!("Could not reach GitHub ({err}). Check the network and retry."),
+            403 => "GitHub rejected the request (403) — most likely an API rate limit. Wait a few minutes and check again.".to_string(),
+            404 => "No 'latest' release found on GitHub yet (404). The upstream repo may not have published any releases.".to_string(),
+            _ => format!("GitHub API returned an HTTP error ({code})."),
         });
     }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let v: Value = serde_json::from_str(&text).map_err(|_| "GitHub returned a malformed response.".to_string())?;
     let assets: Vec<ReleaseAsset> = v
         .get("assets")
@@ -116,6 +91,14 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// True when an archive member name is a plain relative path (no `..`
+/// component, no leading slash/backslash, no drive letter or colon).
+fn safe_member_name(name: &str) -> bool {
+    !name.starts_with(['/', '\\'])
+        && !name.contains(':')
+        && name.split(['/', '\\']).all(|c| c != "..")
+}
+
 /// Extract, refusing path-traversal members. Returns the engine root
 /// (dest itself, or its single child containing bin/basalt.exe).
 fn safe_extract(zip_path: &Path, dest: &Path) -> Result<PathBuf, String> {
@@ -124,9 +107,14 @@ fn safe_extract(zip_path: &Path, dest: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dest).map_err(|e| format!("Cannot create {}: {e}", dest.display()))?;
     let dest_resolved = fs::canonicalize(dest).map_err(|e| format!("Cannot resolve {}: {e}", dest.display()))?;
 
-    // First pass: validate every member path (zip-slip).
+    // First pass: validate every member path (zip-slip). The lexical check
+    // catches names whose parent folder does not exist yet, where
+    // canonicalize() cannot resolve and would otherwise pass.
     for i in 0..archive.len() {
         let f = archive.by_index(i).map_err(|e| e.to_string())?;
+        if !safe_member_name(f.name()) {
+            return Err(format!("Unsafe path in release archive: {:?}", f.name()));
+        }
         let target = dest.join(f.name().replace('/', "\\"));
         let parent = target.parent().unwrap_or(dest);
         let resolved = fs::canonicalize(parent).unwrap_or_else(|_| dest_resolved.clone());
@@ -255,7 +243,7 @@ pub fn release_from_dir_pub(d: &Path) -> Release {
     release_from_dir(d)
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct CleanupReport {
     pub removed: Vec<String>,
     pub retained: Vec<(String, String)>,
@@ -350,4 +338,88 @@ pub fn cleanup_old_releases(layout: &Layout, keep_dir: &Path) -> CleanupReport {
         }
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_member_name_rejects_traversal_and_absolute() {
+        assert!(safe_member_name("bin/basalt.exe"));
+        assert!(safe_member_name("serve\\server.py"));
+        assert!(!safe_member_name("a/../../evil.exe"));
+        assert!(!safe_member_name("../evil.exe"));
+        assert!(!safe_member_name("/etc/passwd"));
+        assert!(!safe_member_name("C:/evil.exe"));
+        assert!(!safe_member_name("C:evil.exe"));
+    }
+
+    #[test]
+    fn safe_extract_rejects_traversal_member() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("beacon-ziptest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let zp = dir.join("bad.zip");
+        {
+            let file = fs::File::create(&zp).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("a/../../evil.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"x").unwrap();
+            zw.finish().unwrap();
+        }
+        let res = safe_extract(&zp, &dir.join("stage"));
+        assert!(res.is_err(), "traversal member must be rejected");
+        assert!(!dir.join("evil.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_release(root: &Path, tag: &str) -> PathBuf {
+        let d = root.join("releases").join(tag);
+        fs::create_dir_all(d.join("bin")).unwrap();
+        fs::create_dir_all(d.join("serve")).unwrap();
+        fs::write(d.join("bin").join("basalt.exe"), b"x").unwrap();
+        fs::write(d.join("serve").join("server.py"), b"x").unwrap();
+        d
+    }
+
+    #[test]
+    fn cleanup_removes_only_plain_old_releases() {
+        let root = std::env::temp_dir().join(format!("beacon-cleanup-{}", std::process::id()));
+        let _ = rmtree_long(&root);
+        let layout = Layout {
+            basalt_root: root.clone(),
+            searxng_root: root.join("searxng"),
+            app_root: root.clone(),
+        };
+        let active = make_release(&root, "v2.0.0");
+        let old = make_release(&root, "v1.0.0");
+        let with_model = make_release(&root, "v0.9.0");
+        fs::create_dir_all(with_model.join("models")).unwrap();
+        fs::write(with_model.join("models").join("m.basalt"), b"m").unwrap();
+        let with_link = make_release(&root, "v0.8.0");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let lnk = with_link.join("link");
+        let _ = run_cmd(
+            "cmd",
+            &[
+                "/C",
+                "mklink",
+                "/J",
+                &lnk.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ],
+            None,
+        );
+        let report = cleanup_old_releases(&layout, &active);
+        assert!(report.removed.contains(&"v1.0.0".to_string()), "{report:?}");
+        assert!(!old.exists());
+        assert!(active.exists());
+        assert!(with_model.join("models").join("m.basalt").exists());
+        assert!(with_link.exists());
+        let _ = rmtree_long(&root);
+    }
 }

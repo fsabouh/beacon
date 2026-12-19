@@ -12,7 +12,6 @@ use egui_extras::{Column, TableBuilder};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use beacon_ui::theme;
@@ -20,6 +19,9 @@ use beacon_ui::*;
 
 use crate::core::*;
 use crate::downloads::{self, Download, DlState};
+use crate::gateway::{
+    self, Check, CheckState, GatewayStatus, KeyEntry, ProbeReport, GATEWAY_LOCAL,
+};
 use crate::github::*;
 use crate::searxng::{self, SearxVersion};
 use crate::win32::{self, TrayCmd, TrayHandle};
@@ -32,16 +34,18 @@ const TAB_MODELS: usize = 2;
 const TAB_VERSIONS: usize = 3;
 const TAB_SEARCH: usize = 4;
 const TAB_LOGS: usize = 5;
-const TAB_COUNT: usize = 6;
+const TAB_GATEWAY: usize = 6;
+const TAB_COUNT: usize = 7;
 
-const TAB_NAMES: [&str; 6] = ["Overview", "Launch", "Models", "Engine", "Search", "Logs"];
-const TAB_SUBS: [&str; 6] = [
+const TAB_NAMES: [&str; 7] = ["Overview", "Launch", "Models", "Engine", "Search", "Logs", "Gateway"];
+const TAB_SUBS: [&str; 7] = [
     "Services, hardware and quick launch",
     "Presets and launch configuration",
     "Model catalogue and downloads",
     "Basalt engine releases",
     "SearXNG metasearch server",
     "Live service logs",
+    "Embedded gateway, keys and connection test",
 ];
 
 const LOG_SOURCES: [(&str, fn(&Layout) -> PathBuf); 4] = [
@@ -106,10 +110,18 @@ pub enum WorkerResult {
     UpdateFound { rel: UpstreamRelease, up_to_date: bool },
     UpdateError { msg: String },
     PiSync { msg: String },
+    /// Silent Pi sync (auto, while a server is already running) — updates the
+    /// status line without a modal dialog.
+    PiSynced { msg: String, id: String, ctx: u64, pi_ctx: Option<u64> },
+    /// Live snapshot of what Basalt is serving (`/v1/models` + `/props` + `/health`).
+    Served { info: Option<ServedModel> },
     Info { msg: String },
     Hw { hw: Hardware },
     Setup { msg: String, err: bool },
     SearxCheck { latest: SearxVersion, up_to_date: bool },
+    GwStatus { st: GatewayStatus },
+    GwProbe { report: ProbeReport },
+    GwDone { msg: String, err: bool },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -153,6 +165,8 @@ enum PendingAction {
         pid: u32,
         expect: Vec<String>,
     },
+    GwRevokeKey(String),
+    GwRestartGateway,
 }
 
 enum Dialog {
@@ -320,6 +334,7 @@ pub fn run() {
             .with_inner_size([1020.0, 700.0])
             .with_min_inner_size([900.0, 600.0])
             .with_app_id("Beacon")
+            .with_icon(std::sync::Arc::new(win32::app_icon_data()))
             .with_visible(start_visible),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -408,6 +423,19 @@ pub struct App {
 
     bs: ServiceStatus,
     ss: ServiceStatus,
+    served: Option<ServedModel>,
+    /// Preset name matched to the served model (cached; refreshed with `served`).
+    served_preset: Option<String>,
+    served_inflight: bool,
+    next_served: Instant,
+    pi_synced: Option<(String, u64)>,
+    pi_sync_inflight: bool,
+    next_pi_sync: Instant,
+    /// Context window Pi's models.json currently has for the served model id.
+    pi_ctx: Option<u64>,
+    /// Last preset launch Beacon recorded (cached; the card must not read the
+    /// state file on every frame).
+    last_launch: Option<ActiveLaunch>,
     autostart_on: bool,
     status_tick: u32,
     next_status: Instant,
@@ -446,6 +474,24 @@ pub struct App {
     search_installed: bool,
     setup_hint: Option<String>,
 
+    // Gateway tab state
+    gw_status: Option<GatewayStatus>,
+    gw_status_inflight: bool,
+    next_gw_status: Instant,
+    gw_busy: bool,
+    gw_keys: Vec<KeyEntry>,
+    gw_keys_err: Option<String>,
+    gw_sel_key: Option<usize>,
+    gw_new_name: String,
+    gw_new_daily: String,
+    gw_new_rpm: String,
+    gw_form_err: Option<String>,
+    gw_created: Option<(String, String)>,
+    gw_test_key: String,
+    gw_probe: Option<ProbeReport>,
+    relay_cfg: crate::tunnel::RelayConfig,
+    relay_port_buf: String,
+
     dialog: Option<Dialog>,
     input_focus_pending: bool,
     pending_hide: bool,
@@ -472,19 +518,6 @@ impl App {
                 hwnd = h as isize;
                 unsafe {
                     win32::enable_dark_mode(h);
-                    let hinst = GetModuleHandleW(std::ptr::null());
-                    let icon = LoadImageW(
-                        hinst,
-                        1 as *const u16,
-                        IMAGE_ICON,
-                        0,
-                        0,
-                        LR_DEFAULTSIZE | LR_SHARED,
-                    ) as isize;
-                    if icon != 0 {
-                        SendMessageW(h, WM_SETICON, ICON_BIG as usize, icon);
-                        SendMessageW(h, WM_SETICON, ICON_SMALL as usize, icon);
-                    }
                 }
             }
         }
@@ -539,6 +572,15 @@ impl App {
             tab: std::env::var("BEACON_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(TAB_OVERVIEW),
             bs: ServiceStatus { running: false, pid: None, image: String::new(), internal: false },
             ss: ServiceStatus { running: false, pid: None, image: String::new(), internal: false },
+            served: None,
+            served_preset: None,
+            served_inflight: false,
+            next_served: Instant::now(),
+            pi_synced: None,
+            pi_sync_inflight: false,
+            next_pi_sync: Instant::now(),
+            pi_ctx: None,
+            last_launch: None,
             autostart_on: autostart_enabled(),
             status_tick: 0,
             next_status: Instant::now() + Duration::from_millis(1500),
@@ -570,6 +612,22 @@ impl App {
             search_body: String::new(),
             search_installed: false,
             setup_hint: None,
+            gw_status: None,
+            gw_status_inflight: false,
+            next_gw_status: Instant::now() + Duration::from_secs(5),
+            gw_busy: false,
+            gw_keys: Vec::new(),
+            gw_keys_err: None,
+            gw_sel_key: None,
+            gw_new_name: String::new(),
+            gw_new_daily: String::new(),
+            gw_new_rpm: String::new(),
+            gw_form_err: None,
+            gw_created: None,
+            gw_test_key: String::new(),
+            gw_probe: None,
+            relay_cfg: crate::tunnel::RelayConfig::default(),
+            relay_port_buf: String::new(),
             dialog: None,
             input_focus_pending: false,
             pending_hide,
@@ -581,6 +639,7 @@ impl App {
         app.refresh_model_list();
         app.ed_model = if app.model_list.is_empty() { None } else { Some(0) };
         app.presets = load_presets(&app.layout);
+        app.last_launch = load_active_launch(&app.layout);
         if !app.presets.is_empty() {
             app.select_preset(0);
         }
@@ -588,6 +647,40 @@ impl App {
         app.announce_external_instances();
         app.refresh_search_info();
         app.refresh_setup_hint();
+        match gateway::ensure_config(&app.layout) {
+            Ok(cfg) => match crate::embed_gateway::start(&cfg) {
+                Ok(msg) => {
+                    log_line(&app.layout, &format!("Startup: {msg}"));
+                }
+                Err(e) => {
+                    let msg = format!("Embedded gateway failed to start: {e}");
+                    log_line(&app.layout, &format!("Startup: {msg}"));
+                    app.last_msg = msg;
+                }
+            },
+            Err(e) => {
+                let msg = format!("Gateway config error: {e}");
+                log_line(&app.layout, &format!("Startup: {msg}"));
+                app.last_msg = msg;
+            }
+        }
+        {
+            let dir = gateway::state_dir(&app.layout);
+            let rp = crate::tunnel::ensure_config(&dir);
+            app.relay_cfg = crate::tunnel::load_config(&rp);
+            app.relay_port_buf = app.relay_cfg.port.to_string();
+            if app.relay_cfg.enabled {
+                if let Err(e) = app.apply_relay() {
+                    let msg = format!("Public access failed to start: {e}");
+                    log_line(&app.layout, &format!("Startup: {msg}"));
+                    app.last_msg = msg;
+                }
+            }
+        }
+        if app.tab == TAB_GATEWAY {
+            app.refresh_gw_keys();
+            app.spawn_gw_status();
+        }
         // initial async loads
         let layout = app.layout.clone();
         app.spawn_worker(move || WorkerResult::Hw { hw: detect_hardware(&layout) });
@@ -760,6 +853,59 @@ impl App {
         if self.status_tick % 10 == 1 {
             self.refresh_setup_hint();
         }
+        self.tick_served();
+    }
+
+    /// Refresh the "what is Basalt serving right now" snapshot (model, quant,
+    /// context, KV cache, sampling defaults). Runs in a worker thread — the UI
+    /// thread must never block on HTTP.
+    fn tick_served(&mut self) {
+        if !self.bs.running {
+            // Server gone: drop the snapshot so the UI never shows stale info.
+            if self.served.is_some() {
+                self.served = None;
+            }
+            self.served_preset = None;
+            self.pi_synced = None;
+            self.pi_ctx = None;
+            return;
+        }
+        if self.served_inflight || Instant::now() < self.next_served {
+            return;
+        }
+        self.served_inflight = true;
+        self.spawn_worker(move || WorkerResult::Served {
+            info: served_model(Duration::from_secs(3)),
+        });
+    }
+
+    /// Re-write Pi's `models.json` when the served model or its context window
+    /// changed (e.g. Beacon attached to a server started outside it, or the
+    /// engine was still loading on the last poll).
+    fn maybe_auto_pi_sync(&mut self) {
+        if !self.settings.pi_sync || self.pi_sync_inflight {
+            return;
+        }
+        let Some(s) = self.served.clone() else { return };
+        if s.id.is_empty() || s.context == 0 {
+            return;
+        }
+        if self.pi_synced.as_ref() == Some(&(s.id.clone(), s.context)) {
+            return;
+        }
+        if Instant::now() < self.next_pi_sync {
+            return;
+        }
+        self.pi_sync_inflight = true;
+        // Retry a failed sync after 20 s instead of hammering the file.
+        self.next_pi_sync = Instant::now() + Duration::from_secs(20);
+        let id = s.id.clone();
+        let ctx = s.context;
+        self.spawn_worker(move || {
+            let msg = sync_pi_config(&id, &id, ctx, None, true);
+            let pi_ctx = pi_model_context(None, &id);
+            WorkerResult::PiSynced { msg, id, ctx, pi_ctx }
+        });
     }
 
     fn tick_log(&mut self) {
@@ -780,7 +926,18 @@ impl App {
                 if self.dl_kind == DlKind::Model {
                     if let Some(dest) = self.dl_dest.clone() {
                         let part = dl.dest.clone();
-                        let _ = std::fs::rename(&part, &dest);
+                        if let Err(e) = std::fs::rename(&part, &dest) {
+                            self.dl = None;
+                            self.dl_dest = None;
+                            self.busy = false;
+                            self.handle_worker_result(WorkerResult::UpdateError {
+                                msg: format!(
+                                    "Download finished but could not be saved to {}: {e}",
+                                    dest.display()
+                                ),
+                            });
+                            return;
+                        }
                         self.dl = None;
                         self.dl_dest = None;
                         self.busy = false;
@@ -821,7 +978,10 @@ impl App {
     fn shutdown_services(&mut self) {
         let pids: Vec<u32> = spawned_pids().into_iter().collect();
         for pid in pids {
-            let _ = stop_process_tree(pid, &[]);
+            if let Some(image) = spawned_image(pid) {
+                // Image check: a PID reused by another program is refused, not killed.
+                let _ = stop_process_tree(pid, &[image.as_str()]);
+            }
         }
     }
 
@@ -830,6 +990,9 @@ impl App {
             return;
         }
         self.cleaned_up = true;
+        crate::tunnel::stop();
+        crate::edge::stop();
+        crate::embed_gateway::stop();
         self.shutdown_services();
         if let Some(t) = self.tray.take() {
             t.shutdown();
@@ -866,11 +1029,6 @@ impl App {
                 self.lib = lib;
                 self.lib_sel = None;
                 self.refresh_setup_hint();
-                if self.hw.probed && !hw.probed {
-                    // The library was built before the hardware probe finished;
-                    // rebuild it once with real GPU/RAM numbers.
-                    self.refresh_library();
-                }
             }
             WorkerResult::Releases { rels } => {
                 self.releases = rels;
@@ -925,7 +1083,31 @@ impl App {
                 self.busy = false;
                 self.last_msg = msg.clone();
                 self.update_status_cached();
+                // The launch-time sync always happens before the server reports
+                // its model: give the silent auto-sync a little back-off so it
+                // can confirm the same values instead of racing this one.
+                self.next_pi_sync = Instant::now() + Duration::from_secs(20);
                 self.info(&msg, "Beacon");
+            }
+            WorkerResult::PiSynced { msg, id, ctx, pi_ctx } => {
+                self.pi_sync_inflight = false;
+                self.last_msg = msg.clone();
+                self.pi_ctx = pi_ctx;
+                if msg.starts_with("Pi config synced") {
+                    self.pi_synced = Some((id, ctx));
+                }
+                // Nothing to reopen (or the user's file could not be read):
+                // stay quiet, keep the message in the status bar and retry
+                // after the backoff in `maybe_auto_pi_sync`.
+            }
+            WorkerResult::Served { info } => {
+                self.served_inflight = false;
+                self.next_served = Instant::now() + Duration::from_secs(3);
+                self.served_preset = info
+                    .as_ref()
+                    .and_then(|s| match_active_preset(&self.layout, &self.presets, s));
+                self.served = info;
+                self.maybe_auto_pi_sync();
             }
             WorkerResult::Info { msg } => {
                 self.busy = false;
@@ -973,22 +1155,46 @@ impl App {
                 self.update_status_cached();
                 if up_to_date {
                     let cur = searxng::installed_version(&self.layout)
-                        .map(|v| v.short())
+                        .map(|v| v.version())
                         .unwrap_or_default();
                     self.last_msg = format!("SearXNG is up to date ({cur})");
                     self.update_status_cached();
-                    self.info(&format!("SearXNG is up to date (commit {cur})."), "Beacon");
+                    self.info(&format!("SearXNG is up to date ({cur})."), "Beacon");
                 } else {
                     let cur = searxng::installed_version(&self.layout)
-                        .map(|v| format!("installed {} ", v.short()))
+                        .map(|v| format!("installed {} ", v.version()))
                         .unwrap_or_else(|| "not installed".to_string());
                     let text = format!(
-                        "A newer SearXNG commit is available: {} ({}) [{}].\n\nDownload and install it now? Your settings.yml and models are kept.",
-                        latest.short(),
-                        latest.date.get(..10).unwrap_or(&latest.date),
+                        "A newer SearXNG version is available: {} ({}).\n\nDownload and install it now? Your settings.yml and models are kept.",
+                        latest.version(),
                         cur
                     );
                     self.confirm("SearXNG update", &text, PendingAction::SearxInstall(latest));
+                }
+            }
+            WorkerResult::GwStatus { st } => {
+                self.gw_status_inflight = false;
+                self.gw_status = Some(st);
+                if self.tab == TAB_GATEWAY {
+                    self.refresh_gw_keys();
+                }
+            }
+            WorkerResult::GwProbe { report } => {
+                self.gw_busy = false;
+                self.last_msg = report.summary.clone();
+                self.gw_probe = Some(report);
+            }
+            WorkerResult::GwDone { msg, err } => {
+                self.gw_busy = false;
+                self.last_msg = msg.clone();
+                if self.tab == TAB_GATEWAY {
+                    self.refresh_gw_keys();
+                    self.spawn_gw_status();
+                }
+                if err {
+                    self.error(&msg);
+                } else {
+                    self.info(&msg, "Gateway");
                 }
             }
         }
@@ -1038,7 +1244,7 @@ impl App {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || self.progress_open() {
+        if self.dialog.is_some() || self.progress_open() || self.gw_created.is_some() {
             return;
         }
         let mut new_tab: Option<usize> = None;
@@ -1064,6 +1270,8 @@ impl App {
                 new_tab = Some(4);
             } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num6) {
                 new_tab = Some(5);
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num7) {
+                new_tab = Some(TAB_GATEWAY);
             }
         });
         if let Some(t) = new_tab {
@@ -1074,6 +1282,9 @@ impl App {
     fn select_tab(&mut self, idx: usize) {
         if idx >= TAB_COUNT {
             return;
+        }
+        if self.tab == TAB_GATEWAY && idx != TAB_GATEWAY {
+            self.gw_test_key.clear();
         }
         self.tab = idx;
         match idx {
@@ -1086,6 +1297,10 @@ impl App {
                 self.next_log = Instant::now() + Duration::from_secs(1);
             }
             TAB_OVERVIEW => self.refresh_setup_hint(),
+            TAB_GATEWAY => {
+                self.refresh_gw_keys();
+                self.spawn_gw_status();
+            }
             _ => {}
         }
     }
@@ -1289,11 +1504,7 @@ impl App {
         self.search_installed = installed;
         self.search_info = if installed {
             let v = match &ver {
-                Some(v) => format!(
-                    "commit {} ({})",
-                    v.short(),
-                    v.date.get(..10).unwrap_or(&v.date)
-                ),
+                Some(v) => format!("version {}", v.version()),
                 None => "source + runtime installed".to_string(),
             };
             format!(
@@ -1305,7 +1516,7 @@ impl App {
                 }
             )
         } else {
-            "SearXNG: not installed yet.\nClick 'Install SearXNG' to download it (source + a self-contained Python runtime, ~150 MB, no system Python needed).".to_string()
+            "SearXNG: not installed yet.\nClick 'Install SearXNG' to download the latest version (source + a self-contained Python runtime, ~150 MB, no system Python needed).".to_string()
         };
         self.search_body = format!(
             "SearXNG is the local metasearch server used as the web-search tool by Pi and other agents.\n\n\
@@ -1396,32 +1607,14 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
                 self.handle_worker_result(WorkerResult::Info { msg });
             }
             PendingAction::InstallSelectedDownload(src) => {
-                let dest_dir = self.layout.models_dir();
-                let _ = std::fs::create_dir_all(&dest_dir);
-                let dest = dest_dir.join(src.file_name().unwrap_or_default());
-                let result: std::io::Result<()> = std::fs::rename(&src, &dest).or_else(|_| {
-                    std::fs::copy(&src, &dest)?;
-                    std::fs::remove_file(&src)?;
-                    Ok(())
-                });
-                match result {
-                    Ok(()) => {
-                        log_line(
-                            &self.layout,
-                            &format!("Installed download to models: {}", dest.display()),
-                        );
-                        self.last_msg = format!(
-                            "Installed {}",
-                            dest.file_name().unwrap_or_default().to_string_lossy()
-                        );
-                        self.update_status_cached();
-                        self.refresh_library();
-                    }
-                    Err(e) => {
-                        self.last_msg = format!("Install failed: {e}");
-                        self.update_status_cached();
-                        self.error(&format!("Failed to move the download: {e}"));
-                    }
+                let msg = self.install_download_file(&src);
+                if msg.starts_with("Install failed") {
+                    self.last_msg = msg.clone();
+                    self.update_status_cached();
+                    self.error(&msg);
+                } else {
+                    self.handle_worker_result(WorkerResult::Info { msg });
+                    self.refresh_library();
                 }
             }
             PendingAction::DeleteModel(path) => match std::fs::remove_file(long_path(&path)) {
@@ -1537,6 +1730,35 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
             }
             PendingAction::StopProcess { name, pid, expect } => {
                 self.stop_pid(&name, pid, expect);
+            }
+            PendingAction::GwRevokeKey(name) => {
+                let dir = gateway::state_dir(&self.layout);
+                match gateway::revoke_key(&gateway::config_path(&dir), &name) {
+                    Ok(()) => {
+                        self.last_msg = format!("Key '{name}' revoked — applied immediately");
+                        self.gw_sel_key = None;
+                        self.refresh_gw_keys();
+                        self.spawn_gw_status();
+                    }
+                    Err(e) => {
+                        self.last_msg = e.clone();
+                        self.error(&e);
+                    }
+                }
+            }
+            PendingAction::GwRestartGateway => {
+                if !self.gw_busy {
+                    self.gw_busy = true;
+                    self.last_msg = "Restarting gateway…".into();
+                    let dir = gateway::state_dir(&self.layout);
+                    self.spawn_worker(move || {
+                        let cfg = gateway::config_path(&dir);
+                        match crate::embed_gateway::start(&cfg) {
+                            Ok(msg) => WorkerResult::GwDone { msg, err: false },
+                            Err(e) => WorkerResult::GwDone { msg: e, err: true },
+                        }
+                    });
+                }
             }
         }
     }
@@ -1660,6 +1882,11 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
             return;
         }
         self.busy = true;
+        // A new engine instance may serve a different model/context: let the
+        // auto Pi sync run again once it reports what it serves.
+        self.pi_synced = None;
+        self.served_preset = None;
+        self.served = None;
         let layout = self.layout.clone();
         self.spawn_worker(move || match start_basalt(&layout, &config_path) {
             Ok(pid) => {
@@ -1708,15 +1935,34 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
                     };
                 }
                 if pi_sync {
-                    if let Some((model_id, ctx)) = pi_served_model(Duration::from_secs(10)) {
-                        let msg = sync_pi_config(&model_id, &model_id, ctx, None, true);
-                        return WorkerResult::PiSync {
-                            msg: format!("Basalt started. {msg}"),
-                        };
+                    // The engine binds its port seconds before the weights are
+                    // loaded; poll until it reports its real context window
+                    // (a single immediate query returns none, which is how Pi
+                    // kept a stale 128K entry after a 256K launch).
+                    let cfg_ctx = config_context_hint(&config_path).unwrap_or(0);
+                    match wait_for_served_model(Duration::from_secs(180)) {
+                        Some((model_id, ctx)) if ctx > 0 => {
+                            let msg = sync_pi_config(&model_id, &model_id, ctx, None, true);
+                            return WorkerResult::PiSync {
+                                msg: format!("Basalt started. {msg}"),
+                            };
+                        }
+                        Some((model_id, _)) if cfg_ctx > 0 => {
+                            // The engine never reported a context: the launched
+                            // preset's value is still better than stale data.
+                            let msg = sync_pi_config(&model_id, &model_id, cfg_ctx, None, true);
+                            return WorkerResult::PiSync {
+                                msg: format!(
+                                    "Basalt started. {msg} (context from the preset — the engine did not report one)."
+                                ),
+                            };
+                        }
+                        _ => {
+                            return WorkerResult::PiSync {
+                                msg: "Basalt started. Pi sync: could not query /v1/models.".into(),
+                            };
+                        }
                     }
-                    return WorkerResult::PiSync {
-                        msg: "Basalt started. Pi sync: could not query /v1/models.".into(),
-                    };
                 }
                 WorkerResult::ServiceStarted {
                     name: "Basalt".into(),
@@ -1758,6 +2004,28 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
         let (config, warnings) =
             build_launch_config(&self.layout, &preset, &model, &families, &kv_map, false);
         self.warnings = warnings.join("\n");
+        // Remember which preset produced this config, so the UI can name the
+        // running preset even after a Beacon restart.
+        let eff_ctx = config
+            .pointer("/models/0/max-context")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let kv = config
+            .pointer("/models/0/kv")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let rec = ActiveLaunch {
+            preset: preset.name.clone(),
+            model: model
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            context: eff_ctx,
+            kv,
+        };
+        save_active_launch(&self.layout, &rec);
+        self.last_launch = Some(rec);
         let config_path = match write_launch_config(&self.layout, &config) {
             Ok(p) => p,
             Err(e) => {
@@ -2154,10 +2422,10 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
         let current_tag = active_release(&self.layout).map(|r| r.tag).unwrap_or_default();
         self.spawn_worker(move || match fetch_latest_release() {
             Ok(rel) => {
-                let up_to_date = parse_version(&rel.tag)
-                    .zip(parse_version(&current_tag))
-                    .map(|(l, c)| l <= c)
-                    .unwrap_or(false);
+                let up_to_date = match (parse_version(&rel.tag), parse_version(&current_tag)) {
+                    (Some(l), Some(c)) => l <= c,
+                    _ => normalize_tag(&rel.tag) == normalize_tag(&current_tag),
+                };
                 WorkerResult::UpdateFound { rel, up_to_date }
             }
             Err(e) => WorkerResult::UpdateError { msg: e },
@@ -2411,7 +2679,7 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
                         Stroke::new(1.8, icon_col),
                     );
                 }
-                _ => {
+                5 => {
                     for (len, dy) in [(11.0, -4.5), (8.0, 0.0), (12.0, 4.5)] {
                         p.line_segment(
                             [
@@ -2421,6 +2689,19 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
                             Stroke::new(1.6, icon_col),
                         );
                     }
+                }
+                _ => {
+                    // Gateway: a ring node with links on both sides.
+                    p.circle_stroke(egui::pos2(cx, cy), 5.6, Stroke::new(1.6, icon_col));
+                    p.circle_filled(egui::pos2(cx, cy), 2.0, icon_col);
+                    p.line_segment(
+                        [egui::pos2(cx - 9.0, cy), egui::pos2(cx - 5.6, cy)],
+                        Stroke::new(1.6, icon_col),
+                    );
+                    p.line_segment(
+                        [egui::pos2(cx + 5.6, cy), egui::pos2(cx + 9.0, cy)],
+                        Stroke::new(1.6, icon_col),
+                    );
                 }
             }
             ui.painter().text(
@@ -2436,9 +2717,61 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
             }
         }
         ui.add_space(18.0);
-        let p = ui.painter();
-        let rect = ui.available_rect_before_wrap();
-        let _ = (p, rect);
+        // Loaded preset / served model badge — visible from every tab.
+        ui.label(
+            RichText::new("LOADED")
+                .font(f_bold(9.5))
+                .color(TEXT_DIM),
+        );
+        ui.add_space(3.0);
+        if self.bs.running {
+            match self.served.clone() {
+                Some(s) => {
+                    let name = self
+                        .served_preset
+                        .clone()
+                        .unwrap_or_else(|| {
+                            if s.alias.is_empty() { s.id.clone() } else { s.alias.clone() }
+                        });
+                    ui.add(
+                        egui::Label::new(RichText::new(name).font(f_bold(12.5)).color(ACCENT))
+                            .wrap(),
+                    );
+                    let mut bits: Vec<String> = Vec::new();
+                    if s.context > 0 {
+                        bits.push(fmt_ctx_short(s.context));
+                    }
+                    if !s.quant.is_empty() {
+                        bits.push(s.quant.clone());
+                    }
+                    if !s.kv.is_empty() {
+                        bits.push(format!("kv {}", s.kv));
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(bits.join(" · ")).font(f_body(10.5)).color(TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                }
+                None => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("querying engine…").font(f_body(11.0)).color(TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        } else {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Basalt stopped").font(f_body(11.0)).color(TEXT_DIM),
+                )
+                .wrap(),
+            );
+        }
+        ui.add_space(14.0);
         ui.label(
             RichText::new(format!("v{}", APP_VERSION))
                 .font(f_body(10.5))
@@ -2524,6 +2857,7 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
             TAB_VERSIONS => self.tab_engine(ui),
             TAB_SEARCH => self.tab_search(ui),
             TAB_LOGS => self.tab_logs(ui),
+            TAB_GATEWAY => self.tab_gateway(ui),
             _ => {}
         }
     }
@@ -2664,6 +2998,151 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
         }
     }
 
+    /// "Served model" card: which preset is loaded and what the engine is
+    /// actually serving (model file, quant, context window, KV cache, sampling).
+    fn served_card(&mut self, ui: &mut egui::Ui) {
+        let running = self.bs.running;
+        let served = self.served.clone();
+        let preset = self.served_preset.clone();
+        let pi_ctx = self.pi_ctx;
+        let last = self.last_launch.clone();
+        card_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Served model").font(f_bold(14.0)).color(TEXT));
+                ui.add_space(10.0);
+                let (col, text) = match (&served, running) {
+                    (Some(s), _) if s.loading => (YELLOW, "Loading weights…".to_string()),
+                    (Some(s), _) if s.asleep => (YELLOW, "Asleep (wakes on request)".to_string()),
+                    (Some(s), _) if s.loaded => (GREEN, "Ready".to_string()),
+                    (Some(_), _) => (YELLOW, "Engine up".to_string()),
+                    (None, true) => (TEXT_DIM, "Querying the engine…".to_string()),
+                    (None, false) => (TEXT_DIM, "Basalt is stopped".to_string()),
+                };
+                ui.label(RichText::new(text).font(f_body(11.5)).color(col));
+            });
+            ui.add_space(6.0);
+            let Some(s) = served else {
+                if let Some(rec) = last {
+                    if !rec.preset.is_empty() {
+                        info_row(
+                            ui,
+                            "Last launch",
+                            &format!("{}  ·  {}", rec.preset, fmt_ctx(rec.context)),
+                            TEXT_DIM,
+                        );
+                    }
+                } else if !running {
+                    info_row(
+                        ui,
+                        "Preset",
+                        "Start Basalt to load a preset — this card then shows the loaded preset, model, quant, context and KV cache.",
+                        TEXT_DIM,
+                    );
+                }
+                return;
+            };
+
+            info_row(
+                ui,
+                "Preset",
+                preset.as_deref().unwrap_or("Custom config — not launched from a preset"),
+                if preset.is_some() { ACCENT } else { TEXT },
+            );
+            let file = if s.file.is_empty() { s.alias.clone() } else { s.file.clone() };
+            let quant = if s.quant.is_empty() {
+                String::new()
+            } else {
+                format!("   ·   quant {}", s.quant)
+            };
+            info_row(ui, "Model", &format!("{file}{quant}"), TEXT);
+            let ctx_max = if s.max_context > 0 && s.max_context != s.context {
+                format!("   ·   engine max {}", fmt_ctx(s.max_context))
+            } else {
+                String::new()
+            };
+            info_row(
+                ui,
+                "Context",
+                &format!("{}{ctx_max}", fmt_ctx(s.context)),
+                if s.context > 0 { TEXT } else { YELLOW },
+            );
+            let mut engine_bits: Vec<String> = Vec::new();
+            if !s.kv.is_empty() {
+                engine_bits.push(format!("KV cache {}", s.kv));
+            }
+            if s.slots > 0 {
+                engine_bits.push(format!(
+                    "{} slot{} on {} GPU{}",
+                    s.slots,
+                    if s.slots == 1 { "" } else { "s" },
+                    s.gpus,
+                    if s.gpus == 1 { "" } else { "s" }
+                ));
+            }
+            if !engine_bits.is_empty() {
+                info_row(ui, "Engine", &engine_bits.join("   ·   "), TEXT);
+            }
+            let mut sample: Vec<String> = Vec::new();
+            if let Some(t) = s.temperature {
+                sample.push(format!("temp {t:.2}"));
+            }
+            if let Some(p) = s.top_p {
+                sample.push(format!("top_p {p:.2}"));
+            }
+            if let Some(k) = s.top_k {
+                sample.push(format!("top_k {k}"));
+            }
+            if !sample.is_empty() {
+                info_row(ui, "Sampling", &sample.join("   ·   "), TEXT);
+            }
+            if !s.reasoning_efforts.is_empty() || !s.reasoning_default.is_empty() {
+                let mut r = String::new();
+                if !s.reasoning_default.is_empty() {
+                    r.push_str(&format!("default {} ", s.reasoning_default));
+                }
+                if !s.reasoning_efforts.is_empty() {
+                    r.push_str(&format!("({})", s.reasoning_efforts.join(", ")));
+                }
+                info_row(ui, "Reasoning", r.trim(), TEXT);
+            }
+            if !s.id.is_empty() {
+                info_row(ui, "Model id", &format!("{}   ·   clients (Pi, gateway) use this id", s.id), TEXT);
+            }
+            // Pi's own view: shows a stale contextWindow at a glance.
+            if self.settings.pi_sync {
+                match pi_ctx {
+                    Some(c) if c == s.context => info_row(
+                        ui,
+                        "Pi config",
+                        &format!("contextWindow {} — in sync", fmt_num(c as i64)),
+                        GREEN,
+                    ),
+                    Some(c) => info_row(
+                        ui,
+                        "Pi config",
+                        &format!(
+                            "contextWindow {} — stale (open /model in Pi or start a new session to pick up {}). Syncing…",
+                            fmt_num(c as i64),
+                            fmt_num(s.context as i64)
+                        ),
+                        YELLOW,
+                    ),
+                    None => info_row(
+                        ui,
+                        "Pi config",
+                        "no entry for this model yet — syncing…",
+                        TEXT_DIM,
+                    ),
+                }
+            } else {
+                info_row(ui, "Pi config", "sync disabled", TEXT_DIM);
+            }
+            if !s.engine.is_empty() {
+                info_row(ui, "Build", &s.engine, TEXT_DIM);
+            }
+        });
+    }
+
     fn tab_overview(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -2690,6 +3169,8 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
                     self.service_card(&mut cols[0], true);
                     self.service_card(&mut cols[1], false);
                 });
+                ui.add_space(10.0);
+                self.served_card(ui);
                 ui.add_space(10.0);
                 card_ui(ui, |ui| {
                     let hw_text = if self.hw.probed {
@@ -2923,7 +3404,22 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
                                     ) {
                                         let p = PathBuf::from(&path);
                                         match launch_existing_config(&self.layout, &p) {
-                                            Ok(cfg) => self.start_basalt_worker(cfg),
+                                            Ok(cfg) => {
+                                                // A hand-picked config has no presets
+                                                // name: clear the launch record so
+                                                // the UI falls back to matching the
+                                                // served model against the presets.
+                                                let cfg_ctx = config_context_hint(&cfg).unwrap_or(0);
+                                                let rec = ActiveLaunch {
+                                                    preset: String::new(),
+                                                    model: String::new(),
+                                                    context: cfg_ctx,
+                                                    kv: String::new(),
+                                                };
+                                                save_active_launch(&self.layout, &rec);
+                                                self.last_launch = Some(rec);
+                                                self.start_basalt_worker(cfg)
+                                            }
                                             Err(e) => {
                                                 self.last_msg = e.clone();
                                                 self.update_status_cached();
@@ -2939,6 +3435,37 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
                                 if r.changed() {
                                     self.settings.pi_sync = pi;
                                     let _ = save_app_settings(&self.layout, &self.settings);
+                                }
+                                // What Pi currently has on disk for the served model.
+                                let pi_line = match (self.served.as_ref(), self.pi_ctx) {
+                                    (Some(s), Some(c)) if s.context > 0 && c != s.context => {
+                                        format!(
+                                            "Pi has contextWindow {} for {} — the engine serves {} (it will re-sync on the next poll).",
+                                            fmt_num(c as i64),
+                                            s.id,
+                                            fmt_num(s.context as i64)
+                                        )
+                                    }
+                                    (Some(s), Some(c)) if s.context == c => format!(
+                                        "Pi models.json: {} → contextWindow {} (in sync with the running engine).",
+                                        s.id,
+                                        fmt_num(c as i64)
+                                    ),
+                                    (Some(s), None) => format!(
+                                        "Pi models.json has no entry for {} yet.",
+                                        s.id
+                                    ),
+                                    _ => String::new(),
+                                };
+                                if !pi_line.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(pi_line)
+                                                .font(f_body(10.5))
+                                                .color(TEXT_DIM),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
                             });
                     });
@@ -3681,6 +4208,1039 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
         }
     }
 
+    // ------------------------------------------------------------ tab: Gateway
+
+    fn refresh_gw_keys(&mut self) {
+        let dir = gateway::state_dir(&self.layout);
+        match gateway::load_keys(&gateway::config_path(&dir)) {
+            Ok(keys) => {
+                self.gw_keys = keys;
+                self.gw_keys_err = None;
+                if let Some(i) = self.gw_sel_key {
+                    if i >= self.gw_keys.len() {
+                        self.gw_sel_key = None;
+                    }
+                }
+            }
+            Err(e) => {
+                self.gw_keys.clear();
+                self.gw_sel_key = None;
+                self.gw_keys_err = Some(e);
+            }
+        }
+    }
+
+    fn spawn_gw_status(&mut self) {
+        if self.gw_status_inflight {
+            return;
+        }
+        self.gw_status_inflight = true;
+        self.next_gw_status = Instant::now() + Duration::from_secs(5);
+        let dir = gateway::state_dir(&self.layout);
+        self.spawn_worker(move || WorkerResult::GwStatus {
+            st: gateway::status(&dir),
+        });
+    }
+
+    fn start_gw_probe(&mut self) {
+        if self.gw_busy {
+            return;
+        }
+        self.gw_busy = true;
+        self.gw_probe = None;
+        let dir = gateway::state_dir(&self.layout);
+        let key = self.gw_test_key.trim().to_string();
+        let key_opt = if key.is_empty() { None } else { Some(key) };
+        self.spawn_worker(move || WorkerResult::GwProbe {
+            report: gateway::probe(&dir, key_opt.as_deref()),
+        });
+    }
+
+    fn tab_gateway(&mut self, ui: &mut egui::Ui) {
+        self.page_header(ui);
+        egui::ScrollArea::vertical()
+            .id_salt("gw_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.gw_status_card(ui);
+                ui.add_space(10.0);
+                self.gw_public_access_card(ui);
+                ui.add_space(10.0);
+                self.gw_live_card(ui);
+                ui.add_space(10.0);
+                self.gw_usage_card(ui);
+                ui.add_space(10.0);
+                self.gw_keys_card(ui);
+                ui.add_space(10.0);
+                self.gw_test_card(ui);
+                ui.add_space(4.0);
+            });
+    }
+
+    /// Status of the embedded gateway + its controls (restart, open folder).
+    fn gw_status_card(&mut self, ui: &mut egui::Ui) {
+        let dir = gateway::state_dir(&self.layout);
+        // Cheap read of the background status poll; no TCP connect in the UI thread.
+        let running = self
+            .gw_status
+            .as_ref()
+            .map(|s| {
+                s.checks
+                    .iter()
+                    .any(|c| c.label == "Embedded gateway" && c.state == CheckState::Ok)
+            })
+            .unwrap_or(false);
+        let addr = crate::embed_gateway::running_addr();
+        // Tunnel / TLS edge state lives in the public-access card; the embedded
+        // gateway state is the header line here — don't repeat them.
+        let checks: Vec<Check> = self
+            .gw_status
+            .as_ref()
+            .map(|s| {
+                s.checks
+                    .iter()
+                    .filter(|c| !matches!(c.label, "Embedded gateway" | "Public tunnel" | "TLS edge"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let have_status = self.gw_status.is_some();
+        let busy = self.gw_busy;
+        let mut do_open_dir = false;
+        let mut do_restart = false;
+        card_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Gateway").font(f_bold(15.0)).color(TEXT));
+                ui.add_space(8.0);
+                let (col, label) = if running {
+                    (
+                        GREEN,
+                        match addr {
+                            Some(a) => format!("running on {a}"),
+                            None => "running".to_string(),
+                        },
+                    )
+                } else {
+                    (RED, "stopped".to_string())
+                };
+                ui.label(RichText::new(label).font(f_bold(12.5)).color(col));
+                ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                    if self.button_tip(
+                        ui,
+                        "gw_restart",
+                        "Restart gateway",
+                        false,
+                        !busy,
+                        Some("Restart the in-process listener on port 8787. Keys reload automatically; in-flight API requests fail."),
+                    ) {
+                        do_restart = true;
+                    }
+                    if self.button_tip(
+                        ui,
+                        "gw_open_dir",
+                        "Open state folder",
+                        false,
+                        true,
+                        Some("gateway.json, relay.json, usage.jsonl and ACME certs"),
+                    ) {
+                        do_open_dir = true;
+                    }
+                    if busy {
+                        ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if !have_status {
+                ui.label(
+                    RichText::new("Checking gateway…")
+                        .font(f_body(12.0))
+                        .color(TEXT_DIM),
+                );
+            }
+            for c in &checks {
+                let col = match c.state {
+                    CheckState::Ok => GREEN,
+                    CheckState::Warn => YELLOW,
+                    CheckState::Fail => RED,
+                };
+                ui.horizontal(|ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, col);
+                    ui.add_sized(
+                        [150.0, 20.0],
+                        egui::Label::new(RichText::new(c.label).font(f_bold(12.5)).color(TEXT)),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&c.detail).font(f_body(12.0)).color(TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+        });
+        if do_open_dir {
+            let _ = std::fs::create_dir_all(&dir);
+            win32::open_folder(&dir);
+        }
+        if do_restart {
+            self.confirm(
+                "Restart gateway",
+                "Restart the embedded gateway now?\n\nThe in-process listener on port 8787 is stopped and started again; keys reload automatically. In-flight API requests will fail.",
+                PendingAction::GwRestartGateway,
+            );
+        }
+    }
+
+    /// Start/stop the TLS edge + tunnel according to `self.relay_cfg`.
+    fn apply_relay(&mut self) -> Result<String, String> {
+        let port: u16 = self
+            .relay_port_buf
+            .trim()
+            .parse()
+            .map_err(|_| "tunnel port must be a number (1-65535)".to_string())?;
+        if port == 0 {
+            return Err("tunnel port must be 1-65535".into());
+        }
+        self.relay_cfg.port = port;
+        if self.relay_cfg.enabled {
+            let dir = gateway::state_dir(&self.layout);
+            // relay.json is already saved as enabled; refuse unlimited limits.
+            crate::embed_gateway::validate_public(&gateway::config_path(&dir))?;
+            let cache = dir.join("certs");
+            let edge_msg = crate::edge::start(
+                &self.relay_cfg.domain,
+                &self.relay_cfg.email,
+                self.relay_cfg.acme_production,
+                &cache,
+                "127.0.0.1:8787",
+            )?;
+            if let Err(e) = crate::tunnel::start(&self.relay_cfg) {
+                crate::edge::stop();
+                return Err(e);
+            }
+            log_line(&self.layout, &format!("Public access: {edge_msg}"));
+            Ok(format!(
+                "Public access enabled for https://{} (tunnel → {}:{})",
+                self.relay_cfg.domain.trim(),
+                self.relay_cfg.host.trim(),
+                self.relay_cfg.port
+            ))
+        } else {
+            crate::tunnel::stop();
+            crate::edge::stop();
+            Ok("Public access stopped".into())
+        }
+    }
+
+    /// Relay + TLS edge: one card with state, public URL and the settings form.
+    fn gw_public_access_card(&mut self, ui: &mut egui::Ui) {
+        let busy = self.gw_busy;
+        let ts = crate::tunnel::status();
+        let tunnel_running = crate::tunnel::is_running();
+        let edge_up = crate::edge::is_running();
+        let edge_text = crate::edge::status_text();
+        let active = tunnel_running || edge_up;
+        let online = ts.connected && edge_up;
+        let mut do_apply = false;
+        let mut do_stop = false;
+        card_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Public access").font(f_bold(15.0)).color(TEXT));
+                ui.add_space(8.0);
+                let (col, label) = if online {
+                    (GREEN, "online".to_string())
+                } else if active {
+                    (
+                        YELLOW,
+                        if ts.connected {
+                            "TLS edge starting…".to_string()
+                        } else {
+                            "connecting…".to_string()
+                        },
+                    )
+                } else {
+                    (TEXT_DIM, "off".to_string())
+                };
+                ui.label(RichText::new(label).font(f_bold(12.5)).color(col));
+            });
+            let domain = self.relay_cfg.domain.trim().to_string();
+            if !domain.is_empty() && (active || self.relay_cfg.enabled) {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("https://{domain}/v1/..."))
+                        .font(f_mono(13.0))
+                        .color(if online { TEXT } else { TEXT_DIM }),
+                );
+            }
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Calls go through the relay VM (deploy/relay/relayd.py) → pinned-TLS tunnel → Beacon's TLS edge → embedded gateway. Keys, quotas and rate limits apply to every public call.",
+                    )
+                    .font(f_body(12.0))
+                    .color(TEXT_DIM),
+                )
+                .wrap(),
+            );
+            let mut details: Vec<String> = Vec::new();
+            if tunnel_running && !ts.detail.is_empty() {
+                details.push(format!("Tunnel: {}", ts.detail));
+            }
+            if tunnel_running && ts.connected {
+                if ts.connected_since > 0 {
+                    let up = unix_now().saturating_sub(ts.connected_since);
+                    details.push(format!("up {}", fmt_uptime(up)));
+                }
+                details.push(format!(
+                    "{} stream{} open, {} total",
+                    ts.streams_active,
+                    if ts.streams_active == 1 { "" } else { "s" },
+                    ts.streams_total
+                ));
+                details.push(format!(
+                    "↑{} ↓{}",
+                    fmt_bytes(ts.bytes_up),
+                    fmt_bytes(ts.bytes_down)
+                ));
+                if ts.reconnects > 0 {
+                    details.push(format!("{} reconnect{}", ts.reconnects, if ts.reconnects == 1 { "" } else { "s" }));
+                }
+            }
+            if !ts.last_error.is_empty() && (!ts.connected || ts.last_error_age_s < 300) {
+                details.push(format!(
+                    "last error {} ago: {}",
+                    fmt_uptime(ts.last_error_age_s),
+                    ts.last_error
+                ));
+            }
+            if edge_up && !edge_text.is_empty() {
+                details.push(format!("Edge: {edge_text}"));
+            }
+            if !details.is_empty() {
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(details.join("  ·  "))
+                            .font(f_body(11.5))
+                            .color(TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(8.0);
+
+            let field_w = (ui.available_width() - 130.0).max(240.0);
+            egui::Grid::new("relay_grid")
+                .num_columns(2)
+                .spacing([10.0, 8.0])
+                .show(ui, |ui| {
+                    field_label(ui, "VM host");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.relay_cfg.host)
+                            .id_salt("relay_host")
+                            .desired_width(field_w)
+                            .font(f_mono(13.0))
+                            .hint_text("relay VM address or IP"),
+                    );
+                    ui.end_row();
+                    field_label(ui, "Tunnel port");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.relay_port_buf)
+                            .id_salt("relay_port")
+                            .desired_width(field_w)
+                            .font(f_mono(13.0))
+                            .hint_text("80 (shared with the HTTP redirect)"),
+                    );
+                    ui.end_row();
+                    field_label(ui, "Public domain");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.relay_cfg.domain)
+                            .id_salt("relay_domain")
+                            .desired_width(field_w)
+                            .font(f_mono(13.0))
+                            .hint_text("llm.example.com"),
+                    );
+                    ui.end_row();
+                    field_label(ui, "ACME email");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.relay_cfg.email)
+                            .id_salt("relay_email")
+                            .desired_width(field_w)
+                            .font(f_mono(13.0))
+                            .hint_text("optional Let's Encrypt contact"),
+                    );
+                    ui.end_row();
+                    field_label(ui, "Tunnel token");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.relay_cfg.token)
+                            .id_salt("relay_token")
+                            .password(true)
+                            .desired_width(field_w)
+                            .font(f_mono(13.0))
+                            .hint_text("from /etc/llm-relay/token on the VM"),
+                    );
+                    ui.end_row();
+                    field_label(ui, "Cert pin (SHA-256)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.relay_cfg.pin_sha256)
+                            .id_salt("relay_pin")
+                            .desired_width(field_w)
+                            .font(f_mono(12.0))
+                            .hint_text("relay TLS certificate fingerprint printed by setup-relay.sh"),
+                    );
+                    ui.end_row();
+                });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.relay_cfg.acme_production,
+                    RichText::new("Let's Encrypt production (uncheck for staging)").font(f_body(12.0)),
+                );
+                ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                    if active {
+                        if self.button(ui, "relay_stop", "Stop", false, !busy) {
+                            do_stop = true;
+                        }
+                        ui.add_space(6.0);
+                        if self.button_tip(
+                            ui,
+                            "relay_apply",
+                            "Save & restart",
+                            true,
+                            !busy,
+                            Some("Save these settings and restart the tunnel + TLS edge"),
+                        ) {
+                            do_apply = true;
+                        }
+                    } else if self.button_tip(
+                        ui,
+                        "relay_apply",
+                        "Start public access",
+                        true,
+                        !busy,
+                        Some("Save these settings, start the TLS edge and connect the tunnel"),
+                    ) {
+                        do_apply = true;
+                    }
+                });
+            });
+        });
+        if do_apply {
+            self.relay_cfg.enabled = true;
+            let dir = gateway::state_dir(&self.layout);
+            let path = crate::tunnel::config_path(&dir);
+            match crate::tunnel::save_config(&path, &self.relay_cfg) {
+                Ok(()) => match self.apply_relay() {
+                    Ok(msg) => {
+                        self.last_msg = msg.clone();
+                        log_line(&self.layout, &format!("Public access: {msg}"));
+                        self.spawn_gw_status();
+                    }
+                    Err(e) => self.error(&format!("Public access failed: {e}")),
+                },
+                Err(e) => self.error(&format!("Could not save relay config: {e}")),
+            }
+        }
+        if do_stop {
+            self.relay_cfg.enabled = false;
+            let dir = gateway::state_dir(&self.layout);
+            let path = crate::tunnel::config_path(&dir);
+            let _ = crate::tunnel::save_config(&path, &self.relay_cfg);
+            let _ = self.apply_relay();
+            self.last_msg = "Public access stopped".into();
+            self.spawn_gw_status();
+        }
+    }
+
+    /// Live in-process counters: in-flight requests, queue, per-key RPM/quota
+    /// and the most recent requests. Read straight from the running gateway.
+    fn gw_live_card(&mut self, ui: &mut egui::Ui) {
+        let live = crate::embed_gateway::live_snapshot();
+        card_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Live").font(f_bold(15.0)).color(TEXT));
+                ui.add_space(8.0);
+                match &live {
+                    Some(l) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} request{} since start · {} error{}",
+                                l.requests_total,
+                                if l.requests_total == 1 { "" } else { "s" },
+                                l.errors_total,
+                                if l.errors_total == 1 { "" } else { "s" }
+                            ))
+                            .font(f_body(12.5))
+                            .color(TEXT_DIM),
+                        );
+                    }
+                    None => {
+                        ui.label(RichText::new("gateway stopped").font(f_body(12.5)).color(TEXT_DIM));
+                    }
+                }
+            });
+            let Some(l) = &live else {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Start the gateway to see live requests.")
+                        .font(f_body(12.0))
+                        .color(TEXT_DIM),
+                );
+                return;
+            };
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let conc = if l.conc_limit == 0 {
+                    format!("{} (unlimited)", l.conc_used)
+                } else {
+                    format!("{} / {}", l.conc_used, l.conc_limit)
+                };
+                chip(ui, "In flight", &l.in_flight.to_string(), if l.in_flight > 0 { ACCENT } else { TEXT });
+                chip(ui, "Concurrency", &conc, if l.conc_limit > 0 && l.conc_used >= l.conc_limit as usize { YELLOW } else { TEXT });
+                chip(ui, "Queued", &l.queued.to_string(), if l.queued > 0 { YELLOW } else { TEXT });
+            });
+            if !l.keys.is_empty() {
+                ui.add_space(4.0);
+                for k in &l.keys {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [120.0, 18.0],
+                            egui::Label::new(RichText::new(&k.name).font(f_bold(12.5)).color(TEXT)),
+                        );
+                        let rpm = if k.rpm_limit == 0 {
+                            format!("{} req/min (unlimited)", k.rpm_used)
+                        } else {
+                            format!("{} / {} req/min", k.rpm_used, k.rpm_limit)
+                        };
+                        let rpm_col = if k.rpm_limit > 0 && k.rpm_used as u64 >= k.rpm_limit { YELLOW } else { TEXT_DIM };
+                        ui.label(RichText::new(rpm).font(f_body(11.5)).color(rpm_col));
+                        ui.add_space(8.0);
+                        let q = if k.daily_limit == 0 {
+                            format!("{} tokens today (unlimited)", fmt_count(k.today_tokens))
+                        } else {
+                            format!("{} / {} tokens today", fmt_count(k.today_tokens), fmt_count(k.daily_limit))
+                        };
+                        let q_col = if k.daily_limit > 0 && k.today_tokens >= k.daily_limit { RED } else { TEXT_DIM };
+                        ui.label(RichText::new(q).font(f_body(11.5)).color(q_col));
+                        if k.in_flight > 0 {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(format!("{} active", k.in_flight)).font(f_bold(11.5)).color(ACCENT));
+                        }
+                    });
+                }
+            }
+            ui.add_space(6.0);
+            if l.recent.is_empty() {
+                ui.label(
+                    RichText::new("No requests yet.")
+                        .font(f_body(12.0))
+                        .color(TEXT_DIM),
+                );
+                return;
+            }
+            // Newest first.
+            let rows: Vec<&crate::embed_gateway::LiveRequest> = l.recent.iter().rev().collect();
+            let body_h = (rows.len() as f32 * 22.0 + 26.0).clamp(60.0, 210.0);
+            TableBuilder::new(ui)
+                .id_salt("gw_live_table")
+                .striped(true)
+                .resizable(false)
+                .cell_layout(UiLayout::left_to_right(Align::Center))
+                .min_scrolled_height(body_h)
+                .max_scroll_height(body_h)
+                .column(Column::exact(58.0))
+                .column(Column::initial(96.0).at_least(60.0).clip(true))
+                .column(Column::initial(150.0).at_least(90.0).clip(true))
+                .column(Column::exact(40.0))
+                .column(Column::exact(58.0))
+                .column(Column::exact(72.0))
+                .column(Column::remainder().at_least(90.0).clip(true))
+                .header(22.0, |mut header| {
+                    for title in ["Time", "Key", "Path", "HTTP", "ms", "Tokens", "Peer"] {
+                        header.col(|ui| {
+                            ui.label(RichText::new(title).font(f_bold(11.5)).color(TEXT_DIM));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(22.0, rows.len(), |mut row| {
+                        let r = rows[row.index()];
+                        let time = r.ts.get(11..19).unwrap_or(&r.ts);
+                        let status_col = if r.status == 200 {
+                            GREEN
+                        } else if r.status == 499 || r.status == 429 {
+                            YELLOW
+                        } else {
+                            RED
+                        };
+                        let tokens = r.prompt_tokens.saturating_add(r.completion_tokens);
+                        row.col(|ui| {
+                            cell_text(ui, time, f_mono(11.5), TEXT_DIM);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &r.key, f_body(12.0), TEXT);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &r.path, f_mono(11.5), TEXT_DIM);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &r.status.to_string(), f_bold(12.0), status_col);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &r.ms.to_string(), f_body(12.0), TEXT);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &fmt_count(tokens), f_body(12.0), TEXT);
+                        });
+                        row.col(|ui| {
+                            let peer = if r.ip.is_empty() { "local" } else { &r.ip };
+                            cell_text(ui, peer, f_mono(11.5), TEXT_DIM);
+                        });
+                    });
+                });
+        });
+    }
+
+    /// Usage rollup: today / 7 days / 30 days per key, plus a daily bar chart.
+    /// Aggregated on the status-poll worker from usage.jsonl + usage-daily.jsonl.
+    fn gw_usage_card(&mut self, ui: &mut egui::Ui) {
+        let usage = self.gw_status.as_ref().map(|s| s.usage.clone());
+        card_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Usage").font(f_bold(15.0)).color(TEXT));
+                ui.add_space(8.0);
+                match &usage {
+                    Some(u) if u.loaded => {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} tokens / {} requests in the last 30 days",
+                                fmt_count(u.month_tokens),
+                                u.month_requests
+                            ))
+                            .font(f_body(12.5))
+                            .color(TEXT_DIM),
+                        );
+                    }
+                    Some(_) => {
+                        ui.label(RichText::new("no requests recorded yet").font(f_body(12.5)).color(TEXT_DIM));
+                    }
+                    None => {
+                        ui.label(RichText::new("loading…").font(f_body(12.5)).color(TEXT_DIM));
+                    }
+                }
+            });
+            let Some(u) = &usage else { return };
+            if !u.days.is_empty() {
+                ui.add_space(8.0);
+                draw_day_bars(ui, &u.days);
+            }
+            if u.keys.is_empty() {
+                return;
+            }
+            ui.add_space(8.0);
+            let rows = &u.keys;
+            let body_h = (rows.len() as f32 * 24.0 + 28.0).clamp(56.0, 176.0);
+            TableBuilder::new(ui)
+                .id_salt("gw_usage_table")
+                .striped(true)
+                .resizable(false)
+                .cell_layout(UiLayout::left_to_right(Align::Center))
+                .min_scrolled_height(body_h)
+                .max_scroll_height(body_h)
+                .column(Column::initial(130.0).at_least(70.0).clip(true))
+                .column(Column::exact(78.0))
+                .column(Column::exact(96.0))
+                .column(Column::exact(120.0))
+                .column(Column::exact(56.0))
+                .column(Column::exact(62.0))
+                .column(Column::remainder().at_least(80.0).clip(true))
+                .header(22.0, |mut header| {
+                    for title in ["Key", "Today", "7 days", "30 days", "Errors", "Avg ms", "In / out (30d)"] {
+                        header.col(|ui| {
+                            ui.label(RichText::new(title).font(f_bold(11.5)).color(TEXT_DIM));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(24.0, rows.len(), |mut row| {
+                        let k = &rows[row.index()];
+                        row.col(|ui| {
+                            cell_text(ui, &k.key, f_body(12.5), TEXT);
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &fmt_count(k.today_tokens), f_body(12.0), TEXT);
+                        });
+                        row.col(|ui| {
+                            cell_text(
+                                ui,
+                                &format!("{} / {}", fmt_count(k.week_tokens), k.week_requests),
+                                f_body(12.0),
+                                TEXT,
+                            );
+                        });
+                        row.col(|ui| {
+                            cell_text(
+                                ui,
+                                &format!("{} / {}", fmt_count(k.month_tokens), k.month_requests),
+                                f_body(12.0),
+                                TEXT,
+                            );
+                        });
+                        row.col(|ui| {
+                            cell_text(
+                                ui,
+                                &k.month_errors.to_string(),
+                                f_body(12.0),
+                                if k.month_errors > 0 { YELLOW } else { TEXT_DIM },
+                            );
+                        });
+                        row.col(|ui| {
+                            cell_text(ui, &k.month_avg_ms.to_string(), f_body(12.0), TEXT_DIM);
+                        });
+                        row.col(|ui| {
+                            cell_text(
+                                ui,
+                                &format!(
+                                    "{} / {}",
+                                    fmt_count(k.month_prompt),
+                                    fmt_count(k.month_completion)
+                                ),
+                                f_body(12.0),
+                                TEXT_DIM,
+                            );
+                        });
+                    });
+                });
+        });
+    }
+
+    fn gw_keys_card(&mut self, ui: &mut egui::Ui) {
+        let keys: Vec<KeyEntry> = self.gw_keys.clone();
+        let err = self.gw_keys_err.clone();
+        card_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Keys").font(f_bold(15.0)).color(TEXT));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} key{}",
+                        keys.len(),
+                        if keys.len() == 1 { "" } else { "s" }
+                    ))
+                    .font(f_body(12.5))
+                    .color(TEXT_DIM),
+                );
+            });
+            ui.add_space(4.0);
+            if let Some(e) = &err {
+                ui.label(RichText::new(e).font(f_body(12.0)).color(RED));
+            }
+            if !keys.is_empty() {
+                // Never pass 0 here: an inner ScrollArea (the table body) inside the
+                // tab's outer ScrollArea collapses to zero height without a positive
+                // min_scrolled_height (egui issue #1097).
+                let body_h = (keys.len() as f32 * 24.0 + 4.0).clamp(64.0, 176.0);
+                TableBuilder::new(ui)
+                    .id_salt("gw_keys_table")
+                    .striped(true)
+                    .resizable(true)
+                    .sense(egui::Sense::click())
+                    .cell_layout(UiLayout::left_to_right(Align::Center))
+                    .min_scrolled_height(body_h)
+                    .max_scroll_height(176.0)
+                    .column(Column::initial(180.0).at_least(100.0).clip(true))
+                    .column(Column::initial(120.0).at_least(80.0).clip(true))
+                    .column(Column::initial(80.0).at_least(50.0).clip(true))
+                    .column(
+                        Column::remainder()
+                            .at_least(120.0)
+                            .clip(true)
+                            .resizable(false),
+                    )
+                    .header(24.0, |mut header| {
+                        for title in ["Name", "Daily tokens", "RPM", "Hash"] {
+                            header.col(|ui| {
+                                ui.label(
+                                    RichText::new(title)
+                                        .font(f_bold(12.0))
+                                        .color(TEXT_DIM),
+                                );
+                            });
+                        }
+                    })
+                    .body(|body| {
+                        body.rows(24.0, keys.len(), |mut row| {
+                            let i = row.index();
+                            row.set_selected(self.gw_sel_key == Some(i));
+                            let k = &keys[i];
+                            let daily_s = if k.daily_tokens == 0 {
+                                "unlimited".to_string()
+                            } else {
+                                k.daily_tokens.to_string()
+                            };
+                            let rpm_s = if k.rpm == 0 {
+                                "unlimited".to_string()
+                            } else {
+                                k.rpm.to_string()
+                            };
+                            row.col(|ui| {
+                                cell_text(ui, &k.name, f_body(12.5), TEXT);
+                            });
+                            row.col(|ui| {
+                                cell_text(ui, &daily_s, f_body(12.5), TEXT);
+                            });
+                            row.col(|ui| {
+                                cell_text(ui, &rpm_s, f_body(12.5), TEXT);
+                            });
+                            row.col(|ui| {
+                                cell_text(ui, &k.hash_prefix, f_mono(12.0), TEXT_DIM);
+                            });
+                            let resp = row.response();
+                            self.record(&format!("gw_row_{i}"), resp.rect);
+                            if resp.clicked() {
+                                self.gw_sel_key = Some(i);
+                            }
+                        });
+                    });
+            } else {
+                ui.label(
+                    RichText::new("No keys yet — create one below.")
+                        .font(f_body(12.0))
+                        .color(TEXT_DIM),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let can_revoke = self
+                    .gw_sel_key
+                    .and_then(|i| self.gw_keys.get(i))
+                    .is_some();
+                if self.button(ui, "gw_revoke", "Revoke selected", false, can_revoke) {
+                    if let Some(k) = self.gw_sel_key.and_then(|i| self.gw_keys.get(i)).cloned() {
+                        self.confirm(
+                            "Revoke key",
+                            &format!(
+                                "Revoke key '{}'?\n\nClients using it will get 401 immediately. This cannot be undone.",
+                                k.name
+                            ),
+                            PendingAction::GwRevokeKey(k.name.clone()),
+                        );
+                    }
+                }
+                if self.gw_sel_key.is_none() && !keys.is_empty() {
+                    ui.label(
+                        RichText::new("select a row to revoke it")
+                            .font(f_body(11.5))
+                            .color(TEXT_DIM),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                field_label(ui, "Name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.gw_new_name)
+                        .id_salt("gw_new_name")
+                        .desired_width(140.0)
+                        .font(f_body(13.0))
+                        .hint_text("friend's name"),
+                );
+                field_label(ui, "Daily tokens");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.gw_new_daily)
+                        .id_salt("gw_new_daily")
+                        .desired_width(96.0)
+                        .font(f_body(13.0))
+                        .hint_text("default"),
+                );
+                field_label(ui, "RPM");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.gw_new_rpm)
+                        .id_salt("gw_new_rpm")
+                        .desired_width(72.0)
+                        .font(f_body(13.0))
+                        .hint_text("default"),
+                );
+                if self.button(ui, "gw_create", "Create key", true, true) {
+                    let name = self.gw_new_name.trim().to_string();
+                    let parse_num = |s: &str, what: &str| -> Result<Option<u64>, String> {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            Ok(None)
+                        } else {
+                            t.parse::<u64>()
+                                .map(Some)
+                                .map_err(|_| format!("{what} must be a non-negative whole number"))
+                        }
+                    };
+                    let res = (|| -> Result<(KeyEntry, String), String> {
+                        let daily = parse_num(&self.gw_new_daily, "Daily tokens")?;
+                        let rpm = parse_num(&self.gw_new_rpm, "RPM")?;
+                        let dir = gateway::state_dir(&self.layout);
+                        gateway::add_key(&gateway::config_path(&dir), &name, daily, rpm)
+                    })();
+                    match res {
+                        Ok((entry, token)) => {
+                            self.gw_created = Some((entry.name.clone(), token));
+                            self.gw_new_name.clear();
+                            self.gw_new_daily.clear();
+                            self.gw_new_rpm.clear();
+                            self.gw_form_err = None;
+                            self.last_msg = format!("Key '{}' created — applied immediately", entry.name);
+                            self.refresh_gw_keys();
+                            self.spawn_gw_status();
+                        }
+                        Err(e) => self.gw_form_err = Some(e),
+                    }
+                }
+            });
+            if let Some(e) = &self.gw_form_err {
+                ui.label(RichText::new(e).font(f_body(12.0)).color(RED));
+            }
+        });
+    }
+
+    fn gw_test_card(&mut self, ui: &mut egui::Ui) {
+        let busy = self.gw_busy;
+        let probe = self.gw_probe.clone();
+        card_ui(ui, |ui| {
+            ui.label(RichText::new("Test a key").font(f_bold(15.0)).color(TEXT));
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Paste an API key to verify it against the embedded gateway. Keys are stored only as hashes, so the fk_... value is shown once when created — never stored. The pasted key is not saved.",
+                    )
+                    .font(f_body(12.0))
+                    .color(TEXT_DIM),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.gw_test_key)
+                        .id_salt("gw_test_key")
+                        .password(true)
+                        .desired_width(340.0)
+                        .font(f_mono(13.0))
+                        .hint_text("fk_name_…"),
+                );
+                let label = if busy { "Testing…" } else { "Test key" };
+                if self.button(ui, "gw_test", label, true, !busy) {
+                    self.start_gw_probe();
+                }
+                if busy {
+                    ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                }
+            });
+            if let Some(rep) = &probe {
+                ui.add_space(8.0);
+                for s in &rep.steps {
+                    let col = if s.ok { GREEN } else { RED };
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(
+                            egui::vec2(14.0, 18.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().circle_filled(r.center(), 4.5, col);
+                        ui.add_sized(
+                            [180.0, 20.0],
+                            egui::Label::new(
+                                RichText::new(&s.name).font(f_body(12.5)).color(TEXT),
+                            ),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&s.detail).font(f_body(12.0)).color(TEXT_DIM),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+                ui.add_space(4.0);
+                let all_ok = rep.steps.iter().all(|s| s.ok);
+                ui.label(
+                    RichText::new(&rep.summary)
+                        .font(f_bold(13.0))
+                        .color(if all_ok { GREEN } else { RED }),
+                );
+            }
+        });
+    }
+
+    fn show_gw_key_modal(&mut self, ctx: &egui::Context) {
+        let Some((name, token)) = self.gw_created.clone() else {
+            return;
+        };
+        let modal_frame = egui::Frame::NONE
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, CARD_BORDER))
+            .corner_radius(12)
+            .inner_margin(Margin::same(18));
+        let mut copy_clicked = false;
+        let mut done_clicked = false;
+        egui::Modal::new(egui::Id::unique("beacon_gw_key"))
+            .backdrop_color(Color32::from_black_alpha(160))
+            .frame(modal_frame)
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(
+                    RichText::new("Key created — copy it now")
+                        .font(f_bold(15.0))
+                        .color(TEXT),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Key for '{name}' — this is the only time it will be shown."
+                    ))
+                    .font(f_body(12.0))
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(RichText::new(&token).font(f_mono(13.0)).color(TEXT))
+                        .selectable(true)
+                        .wrap(),
+                );
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "It is stored only as a SHA-256 hash in gateway.json — if you lose it you must revoke the key and create a new one. Keys apply immediately.",
+                        )
+                        .font(f_body(11.0))
+                        .color(YELLOW),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.with_layout(UiLayout::right_to_left(Align::Center), |ui| {
+                    let (_, resp_done) = modal_button(ui, "Done", false);
+                    if resp_done.clicked() {
+                        done_clicked = true;
+                    }
+                    ui.add_space(6.0);
+                    let (_, resp_copy) = modal_button(ui, "Copy key", true);
+                    if resp_copy.clicked() {
+                        copy_clicked = true;
+                    }
+                });
+            });
+        if copy_clicked {
+            ctx.copy_text(token.clone());
+            self.last_msg = "Key copied to clipboard".into();
+        }
+        if done_clicked {
+            self.gw_created = None;
+        }
+    }
+
     // ------------------------------------------------------------ modals
 
     fn show_modals(&mut self, ctx: &egui::Context) {
@@ -3689,6 +5249,9 @@ How it works:\n  • 'Install SearXNG' downloads the latest source from GitHub (
         }
         if let Some(dlg) = self.dialog.take() {
             self.show_dialog(ctx, dlg);
+        }
+        if self.gw_created.is_some() {
+            self.show_gw_key_modal(ctx);
         }
     }
 
@@ -4079,6 +5642,124 @@ fn modal_button(ui: &mut egui::Ui, text: &str, primary: bool) -> (egui::Rect, eg
     (rect, resp)
 }
 
+/// Small "label value" pair used in the Gateway cards.
+fn chip(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
+    ui.label(RichText::new(label).font(f_body(11.5)).color(TEXT_DIM));
+    ui.label(RichText::new(value).font(f_bold(12.5)).color(color));
+    ui.add_space(12.0);
+}
+
+fn fmt_count(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+fn fmt_bytes(n: u64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < units.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", units[i])
+    }
+}
+
+fn fmt_uptime(s: u64) -> String {
+    if s >= 86_400 {
+        format!("{}d {}h", s / 86_400, (s % 86_400) / 3600)
+    } else if s >= 3600 {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{}m {}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Daily token bars for the Usage card (oldest left, newest right).
+fn draw_day_bars(ui: &mut egui::Ui, days: &[crate::usage_stats::UsageDay]) {
+    let width = (ui.available_width() - 4.0).max(120.0);
+    let height = 44.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width + 4.0, height + 16.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let bars = egui::Rect::from_min_size(rect.min, egui::vec2(width, height));
+    let max = days.iter().map(|d| d.tokens).max().unwrap_or(1).max(1) as f32;
+    let n = days.len() as f32;
+    let gap = 2.0;
+    let bw = ((width - gap * (n - 1.0)) / n).max(2.0);
+    for (i, d) in days.iter().enumerate() {
+        let h = ((d.tokens as f32 / max) * (height - 2.0)).max(1.5);
+        let x = bars.left() + i as f32 * (bw + gap);
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x, bars.bottom() - h),
+            egui::pos2(x + bw, bars.bottom()),
+        );
+        let col = if d.errors > 0 && d.errors >= d.requests { RED } else { ACCENT };
+        painter.rect_filled(bar, 1.0, col);
+    }
+    painter.line_segment(
+        [
+            egui::pos2(bars.left(), bars.bottom() + 0.5),
+            egui::pos2(bars.right(), bars.bottom() + 0.5),
+        ],
+        egui::Stroke::new(1.0, CARD_BORDER),
+    );
+    // Oldest / newest date label under the chart.
+    if let (Some(first), Some(last)) = (days.first(), days.last()) {
+        painter.text(
+            egui::pos2(bars.left(), bars.bottom() + 3.0),
+            Align2::LEFT_TOP,
+            &first.day[5..],
+            f_mono(10.0),
+            TEXT_DIM,
+        );
+        painter.text(
+            egui::pos2(bars.right(), bars.bottom() + 3.0),
+            Align2::RIGHT_TOP,
+            &last.day[5..],
+            f_mono(10.0),
+            TEXT_DIM,
+        );
+    }
+    if resp.hovered() {
+        if let Some(pos) = resp.hover_pos() {
+            let idx = (((pos.x - bars.left()) / (bw + gap)).floor() as isize).clamp(0, days.len() as isize - 1) as usize;
+            if let Some(d) = days.get(idx) {
+                resp.on_hover_text(format!(
+                    "{} — {} tokens, {} requests{}",
+                    d.day,
+                    fmt_count(d.tokens),
+                    d.requests,
+                    if d.errors > 0 {
+                        format!(", {} errors", d.errors)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+        }
+    }
+}
+
 fn cell_text(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) {
     let rect = ui.max_rect();
     ui.painter().text(
@@ -4091,7 +5772,57 @@ fn cell_text(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) {
 }
 
 fn field_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).font(f_body(11.0)).color(TEXT_DIM));
+    ui.label(RichText::new(text).font(f_body(12.0)).color(TEXT_DIM));
+}
+
+/// Context window as "262,144 tokens (256K)".
+fn fmt_ctx(n: u64) -> String {
+    if n == 0 {
+        return "unknown".into();
+    }
+    let k = n as f64 / 1024.0;
+    let short = if n >= 1024 {
+        if (k - k.round()).abs() < 0.05 {
+            format!("{}K", k.round() as u64)
+        } else {
+            format!("{k:.1}K")
+        }
+    } else {
+        String::new()
+    };
+    if short.is_empty() {
+        format!("{} tokens", fmt_num(n as i64))
+    } else {
+        format!("{} tokens ({short})", fmt_num(n as i64))
+    }
+}
+
+/// Context window short form: "256K".
+fn fmt_ctx_short(n: u64) -> String {
+    if n == 0 {
+        return "? ctx".into();
+    }
+    let k = n as f64 / 1024.0;
+    if n >= 1024 && (k - k.round()).abs() < 0.05 {
+        format!("{}K ctx", k.round() as u64)
+    } else {
+        format!("{} ctx", fmt_num(n as i64))
+    }
+}
+
+/// One "Label   value" line used by the Served-model card.
+fn info_row(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(104.0, 18.0),
+            UiLayout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_max_width(104.0);
+                ui.label(RichText::new(label).font(f_body(11.5)).color(TEXT_DIM));
+            },
+        );
+        ui.add(egui::Label::new(RichText::new(value).font(f_body(12.0)).color(color)).wrap());
+    });
 }
 
 /// Inner padding of every card, and the frame border width. Card content is
@@ -4364,6 +6095,22 @@ impl App {
                 "start_minimized": self.settings.start_minimized,
                 "pi_sync": self.settings.pi_sync,
             },
+            "served": self.served.as_ref().map(|s| serde_json::json!({
+                "id": s.id,
+                "alias": s.alias,
+                "file": s.file,
+                "quant": s.quant,
+                "context": s.context,
+                "max_context": s.max_context,
+                "kv": s.kv,
+                "slots": s.slots,
+                "gpus": s.gpus,
+                "loaded": s.loaded,
+                "loading": s.loading,
+                "asleep": s.asleep,
+            })),
+            "served_preset": self.served_preset,
+            "pi_context": self.pi_ctx,
             "rects": self.debug_rects,
         });
         let dir = self.layout.logs_dir();
@@ -4427,6 +6174,9 @@ impl eframe::App for App {
             self.tick_log();
             self.next_log = now + Duration::from_secs(1);
         }
+        if self.tab == TAB_GATEWAY && now >= self.next_gw_status {
+            self.spawn_gw_status();
+        }
         if self.progress_open() && now >= self.next_dl {
             self.tick_download();
             self.next_dl = now + Duration::from_millis(250);
@@ -4466,6 +6216,9 @@ impl eframe::App for App {
         // schedule next repaint
         let mut after_ms = 1500u64;
         if self.tab == TAB_LOGS {
+            after_ms = after_ms.min(1000);
+        }
+        if self.tab == TAB_GATEWAY {
             after_ms = after_ms.min(1000);
         }
         if self.progress_open() {

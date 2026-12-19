@@ -5,7 +5,7 @@ use std::process::Command;
 /// carries a proper multi-resolution icon. Falls back gracefully (the app
 /// builds an icon at runtime from the same .ico) when windres is missing.
 fn main() {
-    println!("cargo:rerun-if-changed=../assets/beacon.ico");
+    println!("cargo:rerun-if-changed=../../assets/beacon.ico");
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let ico = PathBuf::from(&manifest).join("../../assets/beacon.ico");
     if !ico.exists() {
