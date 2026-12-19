@@ -312,7 +312,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "beacon"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "axum",
  "beacon_ui",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "beacon_ui"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "bitflags"

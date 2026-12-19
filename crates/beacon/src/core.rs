@@ -20,7 +20,7 @@ pub const SEARXNG_PORT: u16 = 8888;
 pub const GITHUB_REPO: &str = "FahadAlAlawi/Basalt-RTX40";
 pub const USER_AGENT: &str = "Beacon/1.0 (Windows; local launcher)";
 pub const APP_NAME: &str = "Beacon";
-pub const APP_VERSION: &str = "1.0.0";
+pub const APP_VERSION: &str = "1.1.0";
 
 // ---------------------------------------------------------------- paths
 
